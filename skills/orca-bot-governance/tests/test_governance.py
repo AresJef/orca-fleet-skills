@@ -113,12 +113,17 @@ class GovernanceTests(unittest.TestCase):
         write(self.templates / "registry.json", dict(schemaVersion=1, templates={
             "base": dict(output="base.md", sections=sections)}))
 
-    def cli(self, command, *extra, data=None, fail=False, script=SCRIPTS / "gov.py"):
+    def cli(self, command, *extra, data=None, rc=0, script=SCRIPTS / "gov.py"):
         proc = subprocess.run([*PYTHON, script, *command.split(), *extra], cwd=self.home,
                               input=json.dumps(data) if data is not None else "",
                               capture_output=True, text=True, timeout=60)
-        self.assertEqual(proc.returncode != 0, fail, (command, proc.stdout, proc.stderr))
+        self.assertEqual(proc.returncode, rc, (command, proc.stdout, proc.stderr))
         return json.loads(proc.stdout) if proc.stdout else {}
+
+    def reject(self, reason, command, *args, **options):
+        result = self.cli(command, *args, rc=1, **options)
+        self.assertEqual(result["status"], "error")
+        self.assertIn(reason, result["error"])
 
     def apply(self, command, plan, **options):
         return self.cli(command, "--apply", "--plan-file", plan["plan_file"], **options)
@@ -139,12 +144,13 @@ class GovernanceTests(unittest.TestCase):
         self.health("absent")
         survey = dict(hosts=[dict(id="local", kind="local")])
         self.assertEqual(self.cli("setup scan --survey-stdin", data=survey)["survey"], survey)
-        self.cli("setup scan --survey-stdin", data=dict(bots=[]), fail=True)
+        self.reject("Unexpected survey field", "setup scan --survey-stdin", data=dict(bots=[]))
         plan = self.cli("config apply --patch-stdin", data=self.config)
         self.assertFalse(self.conf.exists())
         self.assertTrue(Path(plan["plan_file"]).is_file())
         for flags in [("--patch-stdin",), ("--bot", "alpha")]:
-            self.cli("config apply --apply --plan-file", plan["plan_file"], *flags, data={}, fail=True)
+            self.reject("Apply requires only --apply --plan-file", "config apply --apply --plan-file",
+                        plan["plan_file"], *flags, data={})
             self.assertFalse(self.conf.exists())
         tx = self.apply("config apply", plan)["completed"][0]["tx_id"]
         self.health("ready")
@@ -156,10 +162,25 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(self.commit("cleanup-backups", tx)["status"], "verified")
         self.assertEqual(overlay.read_bytes(), b"{")
 
+    def test_skill_rollback_and_cleanup_with_corrupt_main_config(self):
+        write(self.conf, self.config)
+        result = self.commit("skills sync", "--bot alpha --allow-two-step-swap")
+        tx = result["completed"][0]["tx_id"]
+        installed = self.live / "SKILL.md"
+        self.assertEqual(installed.read_bytes(), b"Y")
+        write(self.conf, "{")
+        self.health("blocked")
+        self.assertEqual(self.commit("rollback", tx)["status"], "verified")
+        self.assertEqual(installed.read_bytes(), b"X")
+        self.assertEqual(self.conf.read_bytes(), b"{")
+        self.assertEqual(self.commit("cleanup-backups", tx)["status"], "verified")
+        self.assertFalse(fs.tx_root(tx).exists())
+        self.assertEqual(self.conf.read_bytes(), b"{")
+
     def test_manual_only(self):
         self.assertFalse(list(PACKAGE.rglob("_rt06.py")))
         for command in ("schedule", "schedule-apply", "precheck"):
-            self.cli(command, fail=True)
+            self.cli(command, rc=2)
 
     def test_soul_tag_adopt_sync_and_overlay_boundary(self):
         write(self.conf, self.config)
@@ -173,26 +194,26 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(self.soul.read_bytes(), document("old").replace("old", "new", 1).encode())
         self.commit("soul sync", "--bot alpha --sections NOTES --include-custom")
         self.assertEqual(self.soul.read_bytes(), document("new").encode())
-        self.cli("soul sync --bot alpha --sections OVERLAY", fail=True)
+        self.reject("Invalid selection", "soul sync --bot alpha --sections OVERLAY")
         self.registry(["BASE", "OVERLAY", "NOTES"])
         for path, version in [(self.base, "next"), (self.soul, "old")]:
             parts = document(version).split("<!-- ")
             write(path, "".join("<!-- " + parts[i] for i in (3, 4, 1, 2, 5, 6)))
         before = self.soul.read_bytes()
-        self.cli("soul sync --bot alpha", fail=True)
+        self.reject("Managed prefix protected", "soul sync --bot alpha")
         self.assertEqual(self.soul.read_bytes(), before)
 
     def test_duplicate_template_and_minimum_version(self):
         duplicate = dict(self.config["templateSources"][0], id="second")
         write(self.conf, dict(self.config, templateSources=self.config["templateSources"] + [duplicate]))
-        self.cli("soul validate", fail=True)
+        self.reject("DUPLICATE_TEMPLATE_ID: base", "soul validate")
         tool = self.home / ("sampletool.cmd" if os.name == "nt" else "sampletool")
         write(tool, ("@echo" if os.name == "nt" else "#!/bin/sh\necho") + " v2.3.4\n")
         if os.name == "posix":
             tool.chmod(0o755)
         os.environ["PATH"] = str(self.home) + os.pathsep + os.environ["PATH"]
         write(self.conf, dict(self.config, minCliVersions={"sampletool": "2.4.0"}))
-        self.cli("soul adopt --bot alpha", fail=True)
+        self.reject("CLI version below minimum: sampletool", "soul adopt --bot alpha")
         write(self.conf, dict(self.config, minCliVersions={"sampletool": "2.3.3"}))
         self.commit("soul adopt", "--bot alpha")
         self.assertTrue(self.soul.exists())
@@ -207,20 +228,21 @@ class GovernanceTests(unittest.TestCase):
                 (self.source / name).chmod(0o755)
         for reference in (r"skills\tool\task.py", 'exec_files: ["skills/tool/a", "skills/tool/b"]'):
             write(self.base, document(reference))
-            self.cli("soul adopt --bot alpha", fail=True)
+            reason = "R04 missing file: task.py" if "task.py" in reference else "R04 missing"
+            self.reject(reason, "soul adopt --bot alpha")
         sentinel = self.home / ".agents/skills/tool/SKILL.md"
         write(sentinel, "global")
         result = self.commit("skills sync", "--bot alpha --allow-two-step-swap")["completed"][0]
         self.assertTrue(result["global_untouched"])
         self.commit("soul adopt", "--bot alpha")
-        self.cli("skills uninstall --bot alpha --skill tool", fail=True)
-        self.cli("rollback", result["tx_id"], fail=True)
+        self.reject("R04 missing skill: tool", "skills uninstall --bot alpha --skill tool")
+        self.reject("R04 missing", "rollback", result["tx_id"])
         (self.source / "b").unlink()
-        self.cli("skills sync --bot alpha --allow-two-step-swap", fail=True)
+        self.reject("R04 missing file: b", "skills sync --bot alpha --allow-two-step-swap")
         write(self.base, document("no refs"))
         soul_tx = self.commit("soul sync", "--bot alpha --include-custom")["completed"][0]["tx_id"]
         self.commit("rollback", result["tx_id"])
-        self.cli("rollback", soul_tx, fail=True)
+        self.reject("R04 missing", "rollback", soul_tx)
         self.commit("skills uninstall", "--bot alpha --skill tool")
         self.assertFalse(self.live.exists())
         self.assertEqual(sentinel.read_bytes(), b"global")
@@ -274,7 +296,7 @@ class GovernanceTests(unittest.TestCase):
         args = "rollout --bot alpha,beta --skill tool --allow-two-step-swap"
         plan = self.cli(args)
         write(self.soul, "drift")
-        self.assertEqual(self.apply("rollout", plan, fail=True)["status"], "stopped")
+        self.assertEqual(self.apply("rollout", plan, rc=1)["status"], "stopped")
         self.assertFalse((beta / "skills/tool").exists())
         self.assertEqual((beta / "SOUL.md").read_bytes(), document("old").encode())
         write(self.soul, document("old"))
@@ -327,7 +349,7 @@ gov.main(["skills", "sync", "--apply", "--plan-file", sys.argv[2]])
         with self.assertRaises(fs.BotPendingIntentError):
             fs.acquire_bot_lock(self.bot)
         write(self.live / "SKILL.md", "Z")
-        self.cli("rollback", tx, fail=True)
+        self.cli("rollback", tx, rc=1)
         self.assertEqual((self.live / "SKILL.md").read_bytes(), b"Z")
         shutil.rmtree(self.live)
         self.assertEqual(self.commit("rollback", tx)["status"], "verified")
@@ -376,7 +398,7 @@ gov.main(["skills", "sync", "--apply", "--plan-file", sys.argv[2]])
         script = live / "scripts/gov.py"
         plan = self.cli("skills sync --target-self", script=script)
         tx = plan["targets"][0]["tx_id"]
-        self.apply("skills sync", plan, fail=fault == "third", script=script)
+        self.apply("skills sync", plan, rc=1 if fault == "third" else 0, script=script)
         manifest = fs.load_manifest(tx)
         self.assertEqual(fs.read_json(fs.ledger_path(manifest)), manifest)
         self.assertFalse((fs.tx_root(tx) / "replace.py").exists())

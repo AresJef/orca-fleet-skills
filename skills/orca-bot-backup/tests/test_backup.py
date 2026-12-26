@@ -183,20 +183,81 @@ class BackupTests(unittest.TestCase):
             (self.root / name).touch()
         accesses = []
 
-        def monitor(function):
+        def record(operation, path):
+            if isinstance(path, (str, bytes, os.PathLike)):
+                candidate = Path(os.fsdecode(path))
+                if any(item == candidate or item in candidate.parents for item in ignored):
+                    accesses.append((operation, candidate))
+
+        class WatchedEntry:
+            # DirEntry metadata may come from the enumeration cache or a native
+            # syscall. Neither route necessarily goes through Python's os.stat.
+            def __init__(self, entry):
+                self.entry = entry
+                self.name = entry.name
+                self.path = entry.path
+
+            def __fspath__(self):
+                return self.path
+
+            def stat(self, *, follow_symlinks=True):
+                record("entry.stat", self.path)
+                return self.entry.stat(follow_symlinks=follow_symlinks)
+
+            def is_dir(self, *, follow_symlinks=True):
+                record("entry.is_dir", self.path)
+                return self.entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_file(self, *, follow_symlinks=True):
+                record("entry.is_file", self.path)
+                return self.entry.is_file(follow_symlinks=follow_symlinks)
+
+            def is_symlink(self):
+                record("entry.is_symlink", self.path)
+                return self.entry.is_symlink()
+
+            def inode(self):
+                record("entry.inode", self.path)
+                return self.entry.inode()
+
+        class WatchedScan:
+            def __init__(self, entries):
+                self.entries = entries
+
+            def __enter__(self):
+                self.entries.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self.entries.__exit__(*exc)
+
+            def close(self):
+                self.entries.close()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return WatchedEntry(next(self.entries))
+
+        def monitor(module, method):
+            function = getattr(module, method)
+            operation = "os." + method if module is os else module.__name__ + "." + method
+
             def watched(path, *args, **kwargs):
-                if isinstance(path, (str, bytes, os.PathLike)):
-                    candidate = Path(os.fsdecode(path))
-                    if any(item == candidate or item in candidate.parents for item in ignored):
-                        accesses.append((function.__name__, candidate))
-                return function(path, *args, **kwargs)
+                record(operation, path)
+                result = function(path, *args, **kwargs)
+                if operation == "os.scandir":
+                    return WatchedScan(result)
+                return result
+
             return watched
 
         with contextlib.ExitStack() as stack:
             for module, methods in [(os, "stat lstat listdir scandir open"), (builtins, "open"),
                                     (io, "open"), (Path, "stat lstat open iterdir")]:
                 for method in methods.split():
-                    stack.enter_context(patch.object(module, method, monitor(getattr(module, method))))
+                    stack.enter_context(patch.object(module, method, monitor(module, method)))
             self.assertEqual(fs.scan_root_conflicts(self.root), sorted(names))
             with self.assertRaisesRegex(ValueError, "ROOT_SYNC_CONFLICT"):
                 storage.inspect(self.root, "global:fixture")
