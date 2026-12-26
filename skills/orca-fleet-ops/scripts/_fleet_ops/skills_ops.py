@@ -136,6 +136,7 @@ def add_link(plan, tool, name, replace=False):
 
 
 def migrate(plan, base, config, stage, answers):
+    plan.tree_hash = tree_hash
     rows = inventory()
     plan.details.update(stage=stage, inventory=rows)
     if base["skills"] != config["skills"] or config["migration"] != base["migration"]:
@@ -175,9 +176,11 @@ def migrate(plan, base, config, stage, answers):
                     if tree_hash(src) != expected:
                         raise ValueError("Migration source drift")
                     dst.parent.mkdir(parents=True, exist_ok=True)
+                    original = tx.image(src)
                     shutil.copytree(src, dst, symlinks=True)
                     if tree_hash(dst) != expected:
                         raise tx.RecoveryRequired("Migration copy mismatch")
+                    return original
                 plan.change(target, dict(expected_tree_sha256=row["tree_sha256"]), copy)
             selected[name] = [tool for tool in variants if tool != "agents"]
             for tool in selected[name]:
@@ -312,7 +315,9 @@ def replacement(plan, row, config):
                 dest.write_bytes(content)
             if tree_hash(staged) != expected or os.path.lexists(path):
                 raise ValueError("Staging verification failed")
+            approved = tx.image(staged)
             staged.rename(path)
+            return approved
 
     def rebuild():
         # Environment launchers embed absolute paths, so build under the final name.
@@ -331,6 +336,104 @@ def replacement(plan, row, config):
 
 def installed():
     return remote.run_orca_cli_minimal(["skills", "installed", "--environment", "local", "--json"])["skills"]
+
+
+def installed_sources():
+    sources = {}
+    for row in installed():
+        name, kind = row["name"], row["sourceKind"]
+        if not name or not kind or not row["id"] or not isinstance(row["providers"], list):
+            raise ValueError("Invalid installed skill")
+        group = sources.setdefault(name, {}).setdefault(kind, [])
+        group.append(dict(id=row["id"], providers=sorted(row["providers"]), sourceLabel=row["sourceLabel"]))
+    for kinds in sources.values():
+        for group in kinds.values():
+            group.sort(key=tx.digest)
+    return sources
+
+
+def native_update(names, *, dry_run=True):
+    if not names and not dry_run:
+        raise ValueError("Explicit skill selection required")
+    options = [arg for name in names for arg in ("--skill", name)] or ["--all"]
+    if dry_run:
+        options.append("--dry-run")
+    env = remote.sanitized_orca_env()
+    proc = subprocess.run([remote.resolve_orca_bin(env), "skills", "update", *options, "--json"],
+                          stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=30)
+    if proc.returncode:
+        raise RuntimeError("Native skills update failed")
+    result = fs.loads_strict_json(proc.stdout.decode())
+    executed = not dry_run
+    if (not isinstance(result, dict) or result.get("executed") is not executed
+            or result.get("scope") != "global" or result.get("notInstalled")):
+        raise ValueError("Unexpected native update scope or missing installation")
+    digest = result["planDigest"]
+    tx.check_hash(digest)
+    plan = result["plan"]
+    if plan.get("planDigest", digest) != digest or not isinstance(plan["skills"], list):
+        raise ValueError("Invalid native update plan")
+    updates = {}
+    for item in plan["skills"]:
+        name = item["name"]
+        tx.check_hash(item["digest"])
+        if (not name or name in updates or not isinstance(item["ops"], list) or not item["ops"]
+                or any(not op.get("kind") or not op.get("path") for op in item["ops"])):
+            raise ValueError("Invalid native skill operations")
+        updates[name] = item
+    if names and set(names) != updates.keys():
+        raise ValueError("Unexpected native targets")
+    return digest, updates
+
+
+def shared_targets(updates):
+    targets = {}
+    for name, item in updates.items():
+        shared = [op for op in item["ops"] if op["role"] == "shared"]
+        if (len(shared) != 1 or Path(shared[0]["path"]) != root() / name
+                or any(op.get("cleanup") or (op["role"] != "shared" and op["kind"] != "keep")
+                       for op in item["ops"])):
+            raise ValueError("Native update outside shared target")
+        op = shared[0]
+        if op["kind"] not in ("keep", "update", "write", "replace", "install"):
+            raise ValueError("Unsupported native operation")
+        targets[name] = op["kind"]
+    return targets
+
+
+def plan_bundled(plan, names, registered):
+    digest, updates = native_update(names)
+    targets = shared_targets(updates)
+    digests = {name: item["digest"] for name, item in updates.items()}
+    plan.details.update(native_plan=digest, bundled_digests=digests)
+    for name, kind in targets.items():
+        path = root() / name
+        fs.validate_no_link_ancestors(path)
+        if not path.is_dir() or set(child.name for child in path.iterdir()) != {"SKILL.md"}:
+            raise ValueError("Expected a plain shared bundled skill")
+        # Orca hashes SKILL.md. The transaction uses the portable path-to-hash manifest.
+        expected = tx.digest({"SKILL.md": digests[name]})
+        if registered[name].get("expected_tree_sha256", expected) != expected:
+            raise ValueError("Bundled tree differs from registration")
+        plan.details["expected_trees"][name] = expected
+        if kind == "keep":
+            if tree_hash(path) != expected:
+                raise ValueError("Native keep does not match installed tree")
+        else:
+            plan.in_place(path, expected)
+
+    def execute():
+        if native_update(names) != (digest, updates):
+            raise ValueError("Native plan drift")
+        if native_update(names, dry_run=False) != (digest, updates):
+            raise tx.RecoveryRequired("Unexpected executed native plan")
+        _, after = native_update(names)
+        if (any(kind != "keep" for kind in shared_targets(after).values())
+                or any(after[name]["digest"] != digests[name] for name in names)):
+            raise tx.RecoveryRequired("Native update not confirmed")
+
+    if any(kind != "keep" for kind in targets.values()):
+        plan.batch.append(execute)
 
 
 def plugins():
@@ -381,23 +484,7 @@ def apply_skills(plan, config):
             plan.in_place(root() / name, expected)
         plan.batch.append(lambda: run_local(argv, root(), {}))
     if bundled:
-        options = [arg for name in bundled for arg in ("--skill", name)]
-        result = remote.run_orca_cli_minimal(["skills", "update", *options, "--dry-run", "--json"])
-        native = result["planDigest"]
-        if not re.fullmatch("[a-f0-9]{64}", native):
-            raise ValueError("Invalid native plan")
-        plan.details.update(native_plan=native, app_version=result.get("appVersion"))
-        updates = {item["name"]: item for item in result["skills"]}
-        if updates.keys() != set(bundled):
-            raise ValueError("Unexpected native targets")
-        for name, item in updates.items():
-            expected = item["expected_tree_sha256"]
-            if Path(item["path"]) != root() / name or not re.fullmatch("[a-f0-9]{64}", expected):
-                raise ValueError("Invalid native target")
-            plan.details["expected_trees"][name] = expected
-            plan.in_place(root() / name, expected)
-        plan.batch.append(lambda: remote.run_orca_cli_minimal(
-            ["skills", "update", *options, "--apply", "--expect-plan-digest", native, "--json"]))
+        plan_bundled(plan, bundled, registered)
     for name, item in registered.items():
         path = root() / name
         fs.validate_no_link_ancestors(path)
@@ -413,11 +500,10 @@ def apply_skills(plan, config):
         for name, expected in plan.details["expected_trees"].items():
             if tree_hash(root() / name) != expected:
                 raise ValueError("Unexpected installed tree: " + name)
-        sources = installed()
+        sources = installed_sources()
         for name, item in registered.items():
-            if not any(r.get("name") == name and r.get("sourceKind") == "home"
-                       and r.get("sourceId") for r in sources):
-                raise ValueError("Missing home source: " + name)
+            if "home" not in sources.get(name, {}):
+                raise ValueError("Unverified home installation: " + name)
             for tool in item.get("links", []):
                 if not link_matches(root(tool) / name, root() / name):
                     raise ValueError("Missing link")
@@ -425,7 +511,7 @@ def apply_skills(plan, config):
                     run_local([tool, "--version"], root(), {})
 
     if plan.batch:
-        mutable = set(external + bundled)
+        mutable = {Path(row["path"]).name for row in plan.changes if row["expected"].get("in_place")}
 
         def protected():
             snapshots = {}
@@ -449,7 +535,7 @@ def apply_skills(plan, config):
     keys = [row["name"] for row in config["plugins"] if row.get("update") is True]
     if config["plugins"]:
         current = plugins()
-        if {r["name"] for r in config["plugins"]} - {item["key"] for item in current}:
+        if {r["name"] for r in config["plugins"]} - {item["pluginKey"] for item in current}:
             raise ValueError("Uninstalled plugin")
     if keys:
         plan.details.update(plugin_keys=keys, plugin_recovery="Native plugins cannot be rolled back",

@@ -58,9 +58,12 @@ def _json_index(data):
 
 
 _KEY = rb"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*"
-_VALUE = rb"""(?:true|false|-?(?:0|[1-9][0-9]*)|"(?:\\.|[^"\\\x00-\x1f\x7f])*"|'[^'\x00-\x1f\x7f]*')"""
-_LINE = re.compile(rb"(" + _KEY + rb")[ \t]*=[ \t]*(" + _VALUE + rb")[ \t]*(?:#.*)?")
-_TABLE = re.compile(rb"\[(" + _KEY + rb")\][ \t]*(?:#.*)?")
+_STRING = rb"""(?:"(?:\\.|[^"\\\x00-\x1f\x7f])*"|'[^'\x00-\x1f\x7f]*')"""
+_SCALAR = rb"(?:true|false|[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|" + _STRING + rb")"
+_ARRAY = rb"\[[ \t]*(?:" + _SCALAR + rb"[ \t]*(?:,[ \t]*" + _SCALAR + rb"[ \t]*)*(?:,[ \t]*)?)?\]"
+_LINE = re.compile(rb"(" + _KEY + rb")[ \t]*=[ \t]*(" + _SCALAR + rb"|" + _ARRAY + rb")[ \t]*(?:#.*)?")
+_SEGMENT = rb"(?:[A-Za-z0-9_-]+|" + _STRING + rb")"
+_TABLE = re.compile(rb"\[[ \t]*(" + _SEGMENT + rb"(?:[ \t]*\.[ \t]*" + _SEGMENT + rb")*)[ \t]*\][ \t]*(?:#.*)?")
 
 
 _ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
@@ -68,7 +71,7 @@ _CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
 
 
 def _decode_basic_string(token):
-    # _LINE has already checked the delimiters and raw characters.
+    # The token grammar already checked delimiters and raw characters.
     text = token[1:-1].decode()
     parts = []
     start = 0
@@ -96,6 +99,14 @@ def _decode_basic_string(token):
             raise ValueError("Invalid TOML escape")
 
 
+def _segment(token):
+    if token.startswith(b'"'):
+        return _decode_basic_string(token)
+    if token.startswith(b"'"):
+        return token[1:-1].decode()
+    return token.decode()
+
+
 def _toml_index(data):
     text = data.decode()
     if sys.version_info >= (3, 11):
@@ -114,7 +125,7 @@ def _toml_index(data):
         table = _TABLE.fullmatch(line)
         if table:
             ends[section] = (offset, 0)
-            section = tuple(table[1].decode().split("."))
+            section = tuple(_segment(part) for part in re.findall(_SEGMENT, table[1]))
             if (section in ends or section in spans
                     or any(key[:len(section)] == section for key in spans)):
                 raise ValueError("Repeated TOML table")
@@ -127,11 +138,11 @@ def _toml_index(data):
                 raise ValueError("Duplicate TOML key")
             if any(key[:i] in ends for i in range(len(section) + 1, len(key))):
                 raise ValueError("Dotted key redefines a TOML table")
-            if match[2].startswith(b'"'):
-                _decode_basic_string(match[2])
-            elif len(match[2].lstrip(b"-")) > 4300 and not match[2].startswith(b"'"):
-                # Match the default decimal conversion limit on Python 3.11+.
-                raise ValueError("TOML integer too long")
+            for token in re.findall(_SCALAR, match[2]):
+                if token.startswith(b'"'):
+                    _decode_basic_string(token)
+                elif len(token.lstrip(b"+-")) > 4300 and not token.startswith(b"'"):
+                    raise ValueError("TOML number too long")
             start = offset + len(raw) - len(raw.lstrip(b" \t"))
             spans[key] = start + match.start(2), start + match.end(2)
         offset += len(raw) + 1
@@ -168,7 +179,7 @@ def patch(data, values, toml):
             elif toml and old.startswith(b"'"):
                 current = old[1:-1].decode()
             else:
-                current = json.loads(old)
+                current = json.loads(old.removeprefix(b"+") if toml else old)
             if type(current) is type(value) and current == value:
                 continue
             edits.append((start, end, encoded))

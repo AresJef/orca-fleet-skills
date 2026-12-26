@@ -6,11 +6,13 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import threading
 import time
 import uuid
 
 from _shared import _fleet_common as common, _fleet_fs as fs
 
+_CACHE_LOCK = threading.Lock()
 PACKAGE = "orca-fleet-ops"
 digest = common.compute_plan_sha256
 MODULES = {"skills", "ai_cli", "safety_baseline", "orca_settings"}
@@ -523,8 +525,13 @@ def commit(plan):
                 raise RecoveryRequired("Concurrent target change")
             if target == ctx.config_location and file_snapshot(target) != plan.inputs["config.json"]:
                 raise RecoveryRequired("Configuration changed before replacement")
-            action()
+            staged = action()
             actual = image(target)
+            if "expected_tree_sha256" in row["expected"]:
+                if (not actual or actual["kind"] != "tree" or actual != staged
+                        or plan.tree_hash(target) != row["expected"]["expected_tree_sha256"]
+                        or image(target) != actual):
+                    raise RecoveryRequired("Unexpected installed tree post-image: " + str(target))
             if row["expected"].get("kind") == "file" and actual != row["expected"]:
                 raise RecoveryRequired("Unexpected file post-image")
             record["post"][str(i)] = actual
@@ -534,9 +541,10 @@ def commit(plan):
                 try:
                     rebuild()
                 finally:
-                    if not matches():
+                    actual = image(target)
+                    if not matches() or image(target) != actual:
                         raise RecoveryRequired("Unexpected change outside virtual environment")
-                    record["post"][str(i)] = image(target)
+                    record["post"][str(i)] = actual
                     write_record(path, record)
         if plan.batch:
             protected = plan.protected()
@@ -712,19 +720,26 @@ def run_gated_write(ctx, args, build):
 def fetch_json(ctx, url, hosts):
     path = ctx.state_dir / "http-cache.json"
     try:
-        cache = read(path, {})
-        entry = cache.get(url, {})
+        with _CACHE_LOCK:
+            entry = read(path, {}).get(url, {})
         if digest(entry.get("body_json")) != entry.get("body_sha256"):
             entry = {}
     except (ValueError, AttributeError, TypeError):
-        cache, entry = {}, {}
+        entry = {}
     response = common.http_fetch_url(url, allowed_hosts=hosts, etag=entry.get("etag"))
     if response["status"] == 304 and entry:
         return entry["body_json"]
     if response["status"] != 200:
         raise ValueError(f"HTTP {response['status']}, retry after {response['retry_after']}")
     body = fs.loads_strict_json(response["data"].decode())
-    cache[url] = dict(body_json=body, body_sha256=digest(body), etag=response["etag"], cached_at=time.time())
-    newest = sorted(cache, key=lambda key: cache[key]["cached_at"])[-200:]
-    save(path, {key: cache[key] for key in newest})
+    with _CACHE_LOCK:
+        try:
+            cache = read(path, {})
+            if not isinstance(cache, dict):
+                cache = {}
+        except ValueError:
+            cache = {}
+        cache[url] = dict(body_json=body, body_sha256=digest(body), etag=response["etag"], cached_at=time.time())
+        newest = sorted(cache, key=lambda key: cache[key]["cached_at"])[-200:]
+        save(path, {key: cache[key] for key in newest})
     return body

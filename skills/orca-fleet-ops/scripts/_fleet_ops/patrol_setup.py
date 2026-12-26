@@ -1,4 +1,5 @@
 """Inventory, reporting, configuration and verified local schedules."""
+from dataclasses import replace
 import io
 import os
 from pathlib import Path
@@ -23,6 +24,8 @@ CAPABILITIES = {"skills": "write", "safety_baseline": "write",
 SPEC = _rt06.PackageScheduleSpec(package="ops", work_soft_limit=45, self_cleanup=5,
                                  supervisor_cleanup_sec=0, margin=5, outer_hard_limit=60,
                                  precheck_timeout=75)
+WORK_BUDGET = SPEC.work_soft_limit
+CLEANUP_BUDGET = SPEC.self_cleanup
 SCRIPTS = Path(__file__).parents[1]
 
 
@@ -63,6 +66,14 @@ def validate_catalogs(config):
         raise ValueError("Missing migration")
 
 
+def providers():
+    data = remote.run_orca_routed(["agent", "installed"], timeout=5)
+    if data.get("truncated"):
+        raise ValueError("Incomplete installed providers")
+    return [row["id"] for row in data["agents"] if row.get("id") and row.get("enabled", True)
+            and row.get("available", True) and row.get("installed", True)]
+
+
 def local_only(ctx, error=None):
     try:
         if error:
@@ -78,8 +89,12 @@ def local_only(ctx, error=None):
         available = True
     except OSError:
         available = False
-    workspaces = []
+    workspaces, agents = [], []
     if available:
+        try:
+            agents = providers()
+        except Exception:
+            pass
         try:
             rows = remote.run_orca_routed(["worktree", "list"], timeout=5)["worktrees"]
             workspaces = [r["id"] for r in rows if r.get("hostId") == "local" and r.get("id")]
@@ -89,47 +104,57 @@ def local_only(ctx, error=None):
         package=tx.PACKAGE, install_mode=ctx.install_mode, config_path=ctx.config_location,
         config_state=state, blocked_reason=reason, orca_available=available,
         current_worktree=os.getenv("ORCA_WORKTREE_ID"), existing_workspaces=workspaces,
-        installed_providers=[name for name in TOOL_REGISTRY if shutil.which(name)])
+        installed_providers=agents)
 
 
-def db_path():
+def user_data():
+    if os.getenv("ORCA_USER_DATA_PATH"):
+        return tx.public_path(os.environ["ORCA_USER_DATA_PATH"])
     if os.name == "nt":
         base = Path(os.environ["APPDATA"])
     elif sys.platform == "darwin":
         base = Path.home() / "Library/Application Support"
     else:
         base = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return tx.public_path(base / "orca/profile-state.db")
+    return tx.public_path(base / "orca")
+
+
+def db_path():
+    base = user_data()
+    index = tx.read(base / "orca-profile-index.json", {"activeProfileId": "local-default"})
+    profile = index["activeProfileId"]
+    if not isinstance(profile, str) or len(fs.validate_portable_relpath(profile).parts) != 1:
+        raise ValueError("Invalid active profile")
+    return fs.canonical_no_link_path(base / "profiles" / profile / "profile-state.db")
 
 
 def settings(keys):
-    path = fs.canonical_no_link_path(db_path())
+    path = db_path()
     fs.ensure_single_hardlink(path)
-    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
     try:
         db.execute("PRAGMA query_only = ON")
         db.execute("PRAGMA busy_timeout = 2000")
-
-        def active():
-            rows = db.execute("SELECT id FROM profiles WHERE active=1").fetchall()
-            if len(rows) != 1:
-                raise ValueError("Unknown active profile")
-            return rows[0][0]
-
-        profile = active()
-        values = {}
-        for key in keys:
-            row = db.execute("SELECT value FROM settings WHERE profile_id=? AND key=?",
-                             (profile, key)).fetchall()
-            if len(row) != 1:
-                raise ValueError("Unreadable setting: " + key)
-            value = row[0][0]
-            values[key] = fs.loads_strict_json(value) if isinstance(value, str) else value
-        if profile != active():
-            raise ValueError("Active profile changed")
-        return values
+        rows = db.execute("SELECT payload FROM profile_state_documents WHERE domain='settings'").fetchmany(2)
+        if len(rows) != 1:
+            raise ValueError("Missing or ambiguous settings document")
+        document = fs.loads_strict_json(rows[0][0])
+        if not isinstance(document, dict):
+            raise ValueError("Invalid settings document")
     finally:
         db.close()
+    if path != db_path():
+        raise ValueError("Active profile changed")
+    values = {}
+    for key in keys:
+        value = document
+        for part in key.split("."):
+            if not isinstance(value, dict) or part not in value:
+                value = {"status": "unset"}
+                break
+            value = value[part]
+        values[key] = value
+    return values
 
 
 def cli_versions(config):
@@ -151,24 +176,24 @@ def cli_versions(config):
 
 
 def collect(config, scan=False, multi=False):
-    if scan:
-        return dict(tools={k: shutil.which(k) for k in TOOL_REGISTRY}, skills=skills_ops.inventory(),
-                    profile_database=str(db_path()),
-                    bundled=[row["name"] for row in skills_ops.installed()],
-                    plugins=[row["key"] for row in skills_ops.plugins()])
     facts = {}
     enabled = config["modules"]
-    if enabled["ai_cli"]:
+    if scan:
+        facts.update(tools={k: shutil.which(k) for k in TOOL_REGISTRY}, profile_database=str(db_path()))
+    elif enabled["ai_cli"]:
         facts["ai_cli"] = cli_versions(config)
-    if enabled["skills"]:
+    if scan or enabled["skills"]:
         facts["skills"] = skills_ops.inventory()
-        facts["plugins"] = {item["key"]: item.get("version") for item in skills_ops.plugins()}
-        facts["sources"] = {}
-        for item in skills_ops.installed():
-            if not item.get("sourceId") or not item.get("sourceKind"):
-                raise ValueError("Missing installed source fields")
-            facts["sources"][item["name"]] = [item["sourceKind"], item["sourceId"], item.get("version")]
-    if enabled["safety_baseline"]:
+        plugins = {item["pluginKey"]: item.get("version") for item in skills_ops.plugins()}
+        facts["plugins"] = list(plugins) if scan else plugins
+        facts["sources"] = skills_ops.installed_sources()
+        _, updates = skills_ops.native_update([])
+        facts["bundled_digests"] = {name: item["digest"] for name, item in updates.items()}
+        facts["bundled_pending"] = {name: [op["kind"] for op in item["ops"] if op["kind"] != "keep"]
+                                    for name, item in updates.items()}
+        if scan:
+            facts["bundled"] = list(updates)
+    if not scan and enabled["safety_baseline"]:
         facts["safety_baseline"] = baseline_ops.inspect_baselines(config, catalog("safety-baseline.catalog"))
     if enabled["orca_settings"]:
         keys = list(catalog("orca-settings.catalog")["required"])
@@ -181,7 +206,12 @@ def run_jobs(jobs, deadline):
 
     def worker(key, job):
         try:
-            results.put((key, job(), None))
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timeout")
+            value = job()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timeout")
+            results.put((key, value, None))
         except Exception as exc:
             results.put((key, None, str(exc) or type(exc).__name__))
 
@@ -207,9 +237,18 @@ def selected(config):
     return [key for key in hosts["selected"] if key not in hosts["exclude"]]
 
 
-def routes(config, survey=None):
-    rows = survey["hosts"] if survey else remote.discover_hosts()
-    hosts = {r["id"]: r for r in rows}
+def routes(config, survey=None, deadline=None):
+    if survey:
+        rows = survey["hosts"]
+    elif deadline is None:
+        rows = remote.discover_hosts()
+    else:
+        # Discovery may query several hosts with unknown platforms.
+        discovered, errors = run_jobs({"hosts": remote.discover_hosts}, deadline)
+        if errors:
+            raise RuntimeError(errors["hosts"])
+        rows = discovered["hosts"]
+    hosts = {r["id"]: dict(r) for r in rows}
     ids = selected(config)
     if survey and survey.get("selected_hosts"):
         ids = [item["id"] if isinstance(item, dict) else item for item in survey["selected_hosts"]]
@@ -221,14 +260,63 @@ def routes(config, survey=None):
                 or host.get("needs_verification") or host.get("platform") not in ("darwin", "linux", "windows", "win32")
                 or (key == "local") != (host["kind"] == "local")):
             gaps[key] = "missing, offline or unverified host"
+        elif key != "local" and deadline is not None:
+            try:
+                if not host.get("machineName"):
+                    info = remote.run_orca_cli_minimal(["host", "name", "--environment", key, "--json"],
+                                                       timeout=remote._remaining(deadline, 15))
+                    if info["platform"] != host["platform"]:
+                        raise ValueError("Host platform changed")
+                    host["machineName"] = info["machineName"]
+                host_anchor(host)
+            except Exception as exc:
+                gaps[key] = "Unverified host: " + str(exc)
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("No selected hosts")
     return hosts, ids, gaps
 
 
-def dispatch(host, payload, request, timeout=60):
+def host_anchor(host):
+    name = host.get("machineName")
+    if (not isinstance(name, str) or not name.strip() or host.get("needs_verification")
+            or host.get("platform") not in ("darwin", "linux", "windows", "win32")):
+        raise ValueError("Missing host identity")
+    return dict(machineName=name, platform=host["platform"])
+
+
+def cleanup_gaps(tracker, hosts, gaps):
+    cleanup = tracker.close_all(deadline=time.monotonic() + CLEANUP_BUDGET)
+    if cleanup["verified_clean"] and not cleanup.get("errors"):
+        return
+    reasons = {}
+    for field in ("remaining", "interpreter_unverified", "create_unverified", "errors"):
+        for entry in cleanup.get(field, []):
+            key = entry["host_id"] if isinstance(entry, dict) else entry[0]
+            reasons.setdefault(key, set()).add(field)
+    if cleanup.get("creating") or not reasons:
+        for key in hosts:
+            reasons.setdefault(key, set()).add("creating" if cleanup.get("creating") else "unknown")
+    for key, fields in reasons.items():
+        reason = "Remote cleanup unverified: " + ", ".join(sorted(fields))
+        gaps[key] = gaps[key] + " / " + reason if key in gaps else reason
+
+
+def tracked_jobs(jobs, deadline):
+    tracker = remote.RemoteSessionTracker()
+    gaps = {}
+    try:
+        tasks = {key: lambda job=job: job(tracker) for key, job in jobs.items()}
+        results, gaps = run_jobs(tasks, deadline)
+    finally:
+        cleanup_gaps(tracker, jobs.keys() - {"local"}, gaps)
+    return results, gaps
+
+
+def dispatch(host, payload, request, *, deadline, tracker):
+    request = dict(request, host_anchor=host_anchor(host))
     output = remote.run_memory_zip_dispatch(host["id"], host["platform"], payload, args=("batch",),
-                                            stdin=common.canonical_json_bytes(request), timeout=timeout)
+                                            stdin=common.canonical_json_bytes(request), deadline=deadline,
+                                            tracker=tracker)
     response = fs.loads_strict_json(output.decode())
     if response.get("target_host") != host["id"]:
         raise ValueError("Unexpected remote identity")
@@ -236,9 +324,9 @@ def dispatch(host, payload, request, timeout=60):
 
 
 def survey_fleet(ctx, config, scan=False, survey=None, precheck=False):
-    deadline = time.monotonic() + (45 if precheck else 90)
+    deadline = time.monotonic() + WORK_BUDGET
     try:
-        hosts, ids, gaps = routes(config, survey)
+        hosts, ids, gaps = routes(config, survey, deadline)
     except Exception as exc:
         hosts, ids = {}, selected(config)
         gaps = {key: "Discovery failed: " + str(exc) for key in ids}
@@ -251,19 +339,19 @@ def survey_fleet(ctx, config, scan=False, survey=None, precheck=False):
         if key in gaps:
             continue
         if key == "local":
-            jobs[key] = lambda: collect(config, scan, len(ids) > 1)
+            jobs[key] = lambda tracker: collect(config, scan, len(ids) > 1)
         else:
             if payload is None:
                 payload = package_bytes()
-            jobs[key] = lambda host=hosts[key]: dispatch(
-                host, payload, dict(request, target_host=host["id"]), max(1, deadline-time.monotonic()))
-    facts, failed = run_jobs(jobs, deadline)
+            jobs[key] = lambda tracker, host=hosts[key]: dispatch(
+                host, payload, dict(request, target_host=host["id"]), deadline=deadline, tracker=tracker)
+    facts, failed = tracked_jobs(jobs, deadline)
     gaps.update(failed)
     topology = "single" if ids == ["local"] else "fleet"
     result = dict(topology_mode="incomplete" if gaps else topology, selected_hosts=ids,
                   facts=facts, gaps=gaps, target_count=len(ids), sampled_count=len(facts))
     if scan:
-        fields = ("id", "kind", "platform", "online", "status", "needs_verification")
+        fields = ("id", "kind", "platform", "machineName", "online", "status", "needs_verification")
         local = local_only(ctx)
         projection = dict(schema_version=1, selected_hosts=ids, unreachable_hosts=list(gaps),
                           **{key: local[key] for key in ("os_platform", "host_timezone", "current_worktree",
@@ -278,6 +366,10 @@ def survey_fleet(ctx, config, scan=False, survey=None, precheck=False):
 
 def analyze(ctx, config, report, deadline):
     facts, gaps = report["facts"], report["gaps"]
+
+    def gap(host, reason):
+        gaps[host] = gaps[host] + " / " + reason if host in gaps else reason
+
     findings, unknown, compare = [], [], {}
     tools = {tool for row in facts.values() for tool, v in row.get("ai_cli", {}).items() if v != "paused"}
     jobs = {tool: lambda name=tool: tx.fetch_json(ctx, "https://registry.npmjs.org/" +
@@ -299,7 +391,7 @@ def analyze(ctx, config, report, deadline):
     for host, row in sorted(facts.items()):
         for key, on in config["modules"].items():
             if on and (key not in row or row[key] is None):
-                gaps[host] = "Missing field: " + key
+                gap(host, "Missing field: " + key)
         for tool, version in row.get("ai_cli", {}).items():
             if version == "paused" or version != latest.get(tool):
                 findings.append([host, tool, version, latest.get(tool), "Settings → Agents"])
@@ -307,7 +399,7 @@ def analyze(ctx, config, report, deadline):
             if info.get("status") == "not_configured" and shutil.which(tool) and host == "local":
                 findings.append([host, tool, "missing configuration"])
             if info.get("status") == "indeterminate":
-                gaps[host] = info["reason"]
+                gap(host, info["reason"])
             if info.get("changed"):
                 findings.append([host, tool, info["changed"]])
         if "orca_settings" in row:
@@ -324,9 +416,10 @@ def analyze(ctx, config, report, deadline):
             for key in row["plugins"].keys() - plugins:
                 unknown.append(tx.digest([host, "plugin", key, row["plugins"][key]]))
             if any(not version for version in row["plugins"].values()):
-                gaps[host] = "Missing plugin version"
+                gap(host, "Missing plugin version")
             compare.setdefault("plugins", {})[host] = row["plugins"]
             compare.setdefault("sources", {})[host] = row["sources"]
+            compare.setdefault("bundled_digests", {})[host] = row["bundled_digests"]
             entities = {}
             for entry in row["skills"]:
                 name = entry["name"]
@@ -340,10 +433,12 @@ def analyze(ctx, config, report, deadline):
                 name = item["name"]
                 if item["source"] == "ignored":
                     continue
-                source = row["sources"].get(name)
-                if item["source"] == "orca_bundled" and source and not source[2]:
-                    gaps[host] = "Missing bundled version"
-                if name not in entities or not source or source[0] != "home":
+                if item["source"] == "orca_bundled":
+                    if name not in row["bundled_digests"]:
+                        gap(host, "Missing native plan: " + name)
+                    elif row["bundled_pending"][name]:
+                        findings.append([host, name, "native update", row["bundled_pending"][name]])
+                if name not in entities or "home" not in row["sources"].get(name, {}):
                     findings.append([host, name, "missing entity or source"])
                 elif item.get("expected_tree_sha256", entities[name]) != entities[name]:
                     findings.append([host, name, "tree mismatch"])
@@ -353,7 +448,11 @@ def analyze(ctx, config, report, deadline):
                         findings.append([host, name, tool, "missing link"])
             compare.setdefault("trees", {})[host] = entities
     for key, items in compare.items():
-        if len({tx.digest(value) for value in items.values()}) > 1:
+        if key == "bundled_digests":
+            for name in sorted({name for group in items.values() for name in group}):
+                if len({group[name] for group in items.values() if name in group}) > 1:
+                    findings.append(["fleet", name, "ORCA_APP_VERSION_SKEW"])
+        elif len({tx.digest(value) for value in items.values()}) > 1:
             findings.append(["fleet", key, "different"])
     if gaps:
         report["topology_mode"] = "incomplete"
@@ -379,25 +478,43 @@ def resolve_target(ctx, args):
             raise ValueError("Bot identity mismatch")
         target["bot_id"] = ctx.self_bot_id
         return target, None, "local"
-    agents = remote.run_orca_routed(["agent", "list"])
-    if agents.get("truncated") or not any(
-            row["id"] == args.provider and row.get("available", True) and row.get("installed", True)
-            and row.get("enabled", True) for row in agents["agents"]):
+    if args.provider not in providers():
         raise ValueError("Provider unavailable")
     data = remote.run_orca_routed(["worktree", "list"])
-    matches = [row for row in data["worktrees"]
-               if (not args.workspace or row["id"] == args.workspace.removeprefix("id:"))
-               and (not args.repo or row.get("repoId") == args.repo.removeprefix("id:"))
-               and (not args.project or row.get("projectId") == args.project.removeprefix("id:"))
-               and row.get("hostId") == (args.host or "local")]
-    if data.get("truncated") or len(matches) != 1:
+    matches = []
+    if args.project and not args.host:
+        project_hosts = {row.get("hostId") for row in data["worktrees"]
+                         if row.get("projectId") == args.project.removeprefix("id:")}
+        if len(project_hosts) > 1:
+            raise ValueError("Select an explicit project host")
+    for row in data["worktrees"]:
+        identity = row.get("identity")
+        alias = identity.get("key") if isinstance(identity, dict) else identity
+        if (row.get("hostId") != (args.host or "local") or row.get("isArchived") or not row.get("id")
+                or args.workspace and args.workspace.removeprefix("id:") not in (row["id"], alias)
+                or args.repo and row.get("repoId") != args.repo.removeprefix("id:")
+                or args.project and row.get("projectId") != args.project.removeprefix("id:")):
+            continue
+        matches.append(row)
+    setups = {(r.get("projectId"), r.get("projectHostSetupId"), r.get("repoId")) for r in matches}
+    if data.get("truncated") or len(setups) != 1 or (args.workspace and len(matches) != 1):
         raise ValueError("Expected a unique execution target")
     row = matches[0]
-    fields = {k: row[k] for k in ("projectId", "executionTargetId", "executionTargetType") if k in row}
-    if (not fields.get("projectId") or not fields.get("executionTargetId")
-            or args.project_id and args.project_id != fields["projectId"]
-            or args.execution_target_id and args.execution_target_id != fields["executionTargetId"]):
+    project, setup, repo = setups.pop()
+    if (args.project_id and args.project_id != project
+            or args.execution_target_id and args.execution_target_id != setup):
         raise ValueError("Unverified target ownership")
+    if args.workspace:
+        target["workspace"] = "id:" + row["id"]
+        fields = {}
+        if args.project_id:
+            fields["projectId"] = project
+        if args.execution_target_id:
+            fields["executionTargetId"] = setup
+    else:
+        if not project or not setup or not repo:
+            raise ValueError("Missing project host setup")
+        fields = dict(projectId=project, executionTargetId=setup)
     return target, fields, row["hostId"]
 
 
@@ -418,11 +535,30 @@ def schedule(ctx, args, plan, config, pending):
     if args.provider:
         expected["bot"] = None
     matches = []
+    retired = set()
     for entry in inventory:
         row, decoded = entry["automation"], entry["decoded"] or {}
         if (decoded.get("scope_sha") == sha or decoded.get("binding_id") == binding
                 or (decoded.get("script_path") == str(script) and decoded.get("expected_mode") == ctx.install_mode)
                 or row.get("name") == args.name):
+            if (decoded.get("script_path") == str(script) and decoded.get("expected_mode") == ctx.install_mode
+                    and decoded.get("subcmd") == SPEC.subcmd and row.get("enabled") is False
+                    and decoded["scope_sha"] != sha and decoded["binding_id"] != binding):
+                old = decoded["binding_id"]
+                flags = decoded["extra_flags"]
+                if (old in retired or not row.get("id") or old != tx.digest([decoded["scope_sha"], ownership, host])
+                        or any(row.get(k) != v for k, v in ownership.items())
+                        or len(flags) != 4 or flags[::2] != ["--config-dir", "--state-dir"]):
+                    raise ValueError("Ambiguous retired automation")
+                old_config, old_state = tx.public_path(flags[1]), tx.public_path(flags[3])
+                prior_ctx = replace(ctx, config_dir=old_config, state_dir=old_state,
+                                    config_location=old_config / "config.json")
+                tx.configuration(prior_ctx)
+                marker = tx.read(old_state / "bindings" / (old + ".json"))
+                if marker != dict(scope_sha=decoded["scope_sha"], mode=ctx.install_mode, id=row["id"]):
+                    raise ValueError("Unverified retired automation")
+                retired.add(old)
+                continue
             if any(row.get(k) != v for k, v in expected.items()) or type(row.get("enabled")) is not bool:
                 raise ValueError("Conflicting existing automation")
             matches.append(row)
@@ -439,7 +575,8 @@ def schedule(ctx, args, plan, config, pending):
         if (not existing or prior["intent"]["binding_id"] != binding
                 or prior_id and prior_id != existing["id"]):
             raise ValueError("Cannot reconcile missing or changed automation")
-    plan.details.update(**options, binding_id=binding, scope_sha=sha, precheck_timeout=SPEC.precheck_timeout,
+    plan.details.update(**options, retired_bindings=sorted(retired), binding_id=binding, scope_sha=sha,
+                        precheck_timeout=SPEC.precheck_timeout,
                         inventory_sha256=tx.digest(inventory), selected_hosts=ids, gaps=gaps, target_host=host,
                         existing_id=existing and existing["id"], reconcile=sorted(r["tx_id"] for r in pending),
                         discovered_hosts=sorted(hosts), recovery_note="Check the automation ID before retrying.")
@@ -583,17 +720,21 @@ def patrol(ctx, args, config):
     return (42 if args.precheck and silent else 0), report
 
 
-def local_plan(ctx, command, config):
-    plan = tx.Plan(ctx, command)
+def check_module(command, config):
+    if command not in ("skills-apply", "baseline-apply"):
+        raise ValueError("Invalid host operation")
     module = "skills" if command == "skills-apply" else "safety_baseline"
-    if CAPABILITIES[module] != "write" or not config["modules"][module]:
+    if CAPABILITIES[module] != "write" or config["modules"][module] is not True:
         raise ValueError("Module disabled")
+
+
+def local_plan(ctx, command, config):
+    check_module(command, config)
+    plan = tx.Plan(ctx, command)
     if command == "skills-apply":
         skills_ops.apply_skills(plan, config)
-    elif command == "baseline-apply":
-        plan.details["differences"] = baseline_ops.inspect_baselines(config, catalog("safety-baseline.catalog"), plan)
     else:
-        raise ValueError("Invalid host operation")
+        plan.details["differences"] = baseline_ops.inspect_baselines(config, catalog("safety-baseline.catalog"), plan)
     return plan
 
 
@@ -601,7 +742,7 @@ def verified_host(request):
     target = request.get("target_host")
     local = [h for h in remote.discover_hosts() if h["kind"] == "local"]
     if (not target or target == "local" or target not in request["scope"] or len(local) != 1
-            or local[0].get("hostId", local[0]["id"]) != target or local[0].get("needs_verification")):
+            or local[0]["id"] != "local" or host_anchor(local[0]) != request.get("host_anchor")):
         raise ValueError("Unverified host identity")
     return target
 
@@ -625,7 +766,7 @@ def batch(ctx, request):
                 or selected(config) != request["scope"]):
             raise ValueError("Remote registry or scope mismatch")
         plan = local_plan(ctx, request["command"], config)
-        plan.details["target_host"] = target
+        plan.details.update(target_host=target, host_anchor=request["host_anchor"])
         return plan
 
     try:
@@ -639,7 +780,9 @@ def batch(ctx, request):
 
 
 def fleet_plan(ctx, command, config):
-    hosts, ids, gaps = routes(config)
+    check_module(command, config)
+    deadline = time.monotonic() + WORK_BUDGET
+    hosts, ids, gaps = routes(config, deadline=deadline)
     if gaps:
         raise ValueError("Incomplete approved scope: " + ", ".join(gaps))
     plan = local_plan(ctx, command, config) if "local" in ids else tx.Plan(ctx, command)
@@ -648,12 +791,15 @@ def fleet_plan(ctx, command, config):
     plan.details["routes"] = {key: hosts[key]["platform"] for key in ids}
     if not others:
         return plan
+    plan.details["host_anchors"] = {key: host_anchor(hosts[key]) for key in others}
     payload = package_bytes()
     request = dict(op="preview", command=command, registry=tx.digest([config["skills"], config["plugins"]]), scope=ids)
-    jobs = {key: lambda host=hosts[key]: dispatch(host, payload, dict(request, target_host=host["id"])) for key in others}
-    responses, failed = run_jobs(jobs, time.monotonic()+90)
+    jobs = {key: lambda tracker, host=hosts[key]: dispatch(
+        host, payload, dict(request, target_host=host["id"]), deadline=deadline, tracker=tracker)
+        for key in others}
+    responses, failed = tracked_jobs(jobs, deadline)
     if failed or any(row["code"] for row in responses.values()):
-        raise ValueError("Incomplete remote preview")
+        raise ValueError("Incomplete remote preview: " + str(failed))
     previews = {key: responses[key]["result"] for key in others}
     all_plans = list(previews.values())
     if "local" in ids:
@@ -661,18 +807,20 @@ def fleet_plan(ctx, command, config):
     for item in config["skills"] if command == "skills-apply" else []:
         if item["source"] in ("local_only", "ignored"):
             continue
+        if item["source"] == "orca_bundled":
+            versions = {preview["bundled_digests"][item["name"]] for preview in all_plans}
+            if len(versions) > 1:
+                raise ValueError("ORCA_APP_VERSION_SKEW")
         hashes = {change["expected"]["expected_tree_sha256"] for preview in all_plans
                   for change in preview["changes"] if "expected_tree_sha256" in change["expected"]
                   and re.split(r"[/\\]", change["path"])[-1] == item["name"]}
         hashes.update(preview["expected_trees"][item["name"]] for preview in all_plans
                       if item["name"] in preview.get("expected_trees", {}))
         if len(hashes) > 1:
-            versions = {p.get("app_version") for p in all_plans}
-            if item["source"] == "orca_bundled" and None not in versions and len(versions) > 1:
-                raise ValueError("ORCA_APP_VERSION_SKEW")
             raise ValueError("Inconsistent expected tree")
     for key, preview in previews.items():
-        if preview.get("target_host") != key or responses[key].get("target_host") != key:
+        if (preview.get("target_host") != key or responses[key].get("target_host") != key
+                or preview.get("host_anchor") != plan.details["host_anchors"][key]):
             raise ValueError("Misrouted remote preview")
     plan.details["remote_plans"] = previews
     plugins = plan.after
@@ -680,14 +828,23 @@ def fleet_plan(ctx, command, config):
     def serial():
         receipts = {}
         changed = bool(plan.changes)
-        for key in others:
-            reply = dispatch(hosts[key], payload, dict(request, op="commit", target_host=key, approval=previews[key]["plan_digest"]))
-            if reply.get("target_host") != key:
-                raise tx.RecoveryRequired("Misrouted commit receipt")
-            receipts[key] = reply["result"]
-            changed = changed or reply["result"].get("changed_any", False)
-            if reply["code"]:
-                return reply["code"], dict(status=reply["result"]["status"], hosts=receipts, changed_any=changed)
+        tracker = remote.RemoteSessionTracker()
+        commit_deadline = time.monotonic() + WORK_BUDGET
+        cleanup = {}
+        try:
+            for key in others:
+                commit = dict(request, op="commit", target_host=key, approval=previews[key]["plan_digest"])
+                reply = dispatch(hosts[key], payload, commit, deadline=commit_deadline, tracker=tracker)
+                if reply.get("target_host") != key:
+                    raise tx.RecoveryRequired("Misrouted commit receipt")
+                receipts[key] = reply["result"]
+                changed = changed or reply["result"].get("changed_any", False)
+                if reply["code"]:
+                    return reply["code"], dict(status=reply["result"]["status"], hosts=receipts, changed_any=changed)
+        finally:
+            cleanup_gaps(tracker, others, cleanup)
+            if cleanup:
+                raise tx.RecoveryRequired(str(cleanup))
         if plugins:
             code, result = plugins()
             return code, dict(result, hosts=receipts, changed_any=changed or result["changed_any"])
@@ -695,6 +852,47 @@ def fleet_plan(ctx, command, config):
 
     plan.after = serial
     return plan
+
+
+def validate_patch(draft):
+    if not isinstance(draft, dict) or draft.keys() - tx.FIELDS:
+        raise ValueError("Invalid main configuration patch")
+    tx.validate(draft, partial=True)
+    if set(draft.get("orcaSettings", [])) - catalog("orca-settings.catalog")["optional"].keys():
+        raise ValueError("Unknown setting")
+    if draft.get("aiCliStates", {}).keys() - TOOL_REGISTRY.keys():
+        raise ValueError("Unknown CLI tool")
+    safety = catalog("safety-baseline.catalog")
+    if set(draft.get("safetyBaseline", [])) - safety.keys():
+        raise ValueError("Unknown safety baseline")
+    for tool, values in draft.get("baselineValues", {}).items():
+        if tool not in safety or any(not re.fullmatch(baseline_ops._KEY, k.encode()) for k in values):
+            raise ValueError("Invalid baseline key")
+    migration = draft.get("migration")
+    if migration and (migration.keys() - {"stage", "selected", "id"} or type(migration["stage"]) is not int):
+        raise ValueError("Invalid migration patch")
+    for item in draft.get("skills", []):
+        fields = {"name", "source", "links", "expected_tree_sha256"}
+        if item["source"] == "zip":
+            fields.update(("archive", "sha256", "subdir"))
+        elif item["source"] == "github_release":
+            fields.update(("repo", "tag", "subdir"))
+        if item.keys() - fields:
+            raise ValueError("Unknown skill field")
+    if any(row.keys() - {"name", "update"} for row in draft.get("plugins", [])):
+        raise ValueError("Unknown plugin field")
+    if "examples" in draft:
+        def check_example(value, template):
+            if type(value) is not type(template):
+                raise ValueError("Invalid example value")
+            if isinstance(value, dict):
+                if value.keys() - template.keys():
+                    raise ValueError("Unknown example field")
+                for key, child in value.items():
+                    check_example(child, template[key])
+            if isinstance(value, list) and any(not isinstance(v, str) for v in value):
+                raise ValueError("Invalid example list")
+        check_example(draft["examples"], catalog("config.example")["examples"])
 
 
 def build_plan(ctx, args, draft):
@@ -709,7 +907,8 @@ def build_plan(ctx, args, draft):
         if args.patch_stdin:
             if not base:
                 raise ValueError("A patch requires existing configuration")
-            updated, masked = common.apply_config_patch(base, draft, overrides=overlay)
+            validate_patch(draft)
+            updated, masked = common.apply_config_patch(base, draft, allowed_keys=draft, overrides=overlay)
         else:
             if draft is None and base is not None:
                 raise ValueError("Supply a complete draft or a patch for existing configuration")
