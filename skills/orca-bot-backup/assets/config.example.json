@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 2,
+  "backupRoot": "",
+  "hosts": ["local"],
+  "retention": {"days": 30, "keepLast": 10, "maxSnapshots": 60},
+  "offlineGraceHours": 72,
+  "alertOnFailure": true,
+  "maxConcurrentHosts": 4,
+  "binaryAllowlist": [],
+  "conflictSuffixes": [".!sync", ".conflict", ".sync-conflict-", "conflicted copy"]
+}
