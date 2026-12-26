@@ -1,0 +1,20 @@
+{
+  "codex": {
+    "path": ".codex/config.toml",
+    "values": {
+      "approval_policy": "on-request",
+      "sandbox_mode": "workspace-write",
+      "features.memories": false,
+      "features.apps": false
+    }
+  },
+  "claude": {
+    "path": ".claude/settings.json",
+    "values": {
+      "autoMemoryEnabled": false,
+      "env.DISABLE_AUTOUPDATER": "1",
+      "env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+      "env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"
+    }
+  }
+}

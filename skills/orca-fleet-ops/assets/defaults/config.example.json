@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "modules": {
+    "skills": true,
+    "ai_cli": true,
+    "safety_baseline": true,
+    "orca_settings": true
+  },
+  "hosts": {"selected": ["local"], "exclude": []},
+  "aiCliStates": {"codex": "active", "claude": "active", "gemini": "active"},
+  "skills": [],
+  "plugins": [],
+  "migration": null,
+  "safetyBaseline": ["codex", "claude"],
+  "orcaSettings": ["theme"],
+  "examples": {
+    "cliStates": ["active", "paused", "disabled"],
+    "registration": {"name": "example-skill", "source": "local_only", "links": ["codex"]},
+    "localVenv": {
+      "rebuild": ["{python}", "-m", "venv", "{venv}"],
+      "verify": ["{venv_python}", "-I", "-B", "--version"]
+    },
+    "note": "Examples are inactive. Put localVenv and enabled external_command entries with argv and affected_skills in read-only overrides.json."
+  }
+}

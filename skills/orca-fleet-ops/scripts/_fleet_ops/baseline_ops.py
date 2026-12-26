@@ -1,0 +1,178 @@
+"""Conservative scalar edits. All offsets refer to the original UTF-8 bytes."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+
+from _shared import _fleet_fs as fs
+
+
+def guarded_read(path):
+    fs.validate_no_link_ancestors(path)
+    try:
+        info = fs.ensure_single_hardlink(path)
+    except FileNotFoundError:
+        return b"", 0o600
+    if os.name != "nt":
+        fs.verify_private_owner_acl(path)
+        if info.st_mode & 0o7077 or not info.st_mode & 0o400:
+            raise ValueError("Expected a private user configuration file")
+    return path.read_bytes(), stat.S_IMODE(info.st_mode)
+
+
+def _json_index(data):
+    # Decode once strictly for duplicates, nonfinite numbers and structural errors.
+    root = fs.loads_strict_json(data.decode())
+    if not isinstance(root, dict):
+        raise ValueError("Expected JSON object")
+    spans, ends = {}, {}
+    token = re.compile(rb'"(?:\\.|[^"\\])*"|[^ \t\r\n,{}\[\]:]+|[{},\[\]:]')
+    tokens = iter(token.finditer(data))
+
+    def walk(first, key):
+        last = first
+        if first[0] in (b"{", b"["):
+            obj = first[0] == b"{"
+            last = next(tokens)
+            count = 0
+            while last[0] not in (b"}", b"]"):
+                if count:
+                    last = next(tokens)
+                if obj:
+                    name = json.loads(last[0])
+                    next(tokens)
+                else:
+                    name = count
+                walk(next(tokens) if obj else last, key + (name,))
+                count += 1
+                last = next(tokens)
+            if obj:
+                ends[key] = (last.start(), count)
+        spans[key] = first.start(), last.end()
+
+    walk(next(tokens), ())
+    return spans, ends
+
+
+_KEY = rb"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*"
+_VALUE = rb"""(?:true|false|-?(?:0|[1-9][0-9]*)|"(?:\\.|[^"\\\x00-\x1f])*"|'[^'\x00-\x1f]*')"""
+_LINE = re.compile(rb"(" + _KEY + rb")[ \t]*=[ \t]*(" + _VALUE + rb")[ \t]*(?:#.*)?")
+_TABLE = re.compile(rb"\[(" + _KEY + rb")\][ \t]*(?:#.*)?")
+
+
+def _toml_index(data):
+    data.decode()
+    if sys.version_info >= (3, 11):
+        import tomllib
+        tomllib.loads(data.decode())
+    spans, ends = {}, {}
+    section = ()
+    offset = 0
+    for raw in data.split(b"\n"):
+        line = raw.rstrip(b"\r").lstrip(b" \t")
+        if b"\r" in line or b"\0" in line:
+            raise ValueError("Invalid TOML control character")
+        table = _TABLE.fullmatch(line)
+        if table:
+            ends[section] = (offset, 0)
+            section = tuple(table[1].decode().split("."))
+            if (section in ends or section in spans
+                    or any(key[:len(section)] == section for key in spans)):
+                raise ValueError("Repeated TOML table")
+        elif line and not line.startswith(b"#"):
+            match = _LINE.fullmatch(line)
+            if not match:
+                raise ValueError("Unsupported TOML structure")
+            key = section + tuple(match[1].decode().split("."))
+            if key in spans or key in ends:
+                raise ValueError("Duplicate TOML key")
+            if match[2].startswith(b'"'):
+                json.loads(match[2])
+            start = offset + len(raw) - len(raw.lstrip(b" \t"))
+            spans[key] = start + match.start(2), start + match.end(2)
+        offset += len(raw) + 1
+    ends[section] = (len(data), 0)
+    for key in (*spans, *ends):
+        if any(key[:i] in spans for i in range(1, len(key))):
+            raise ValueError("TOML scalar/table conflict")
+    return spans, ends
+
+
+def patch(data, values, toml):
+    index = _toml_index if toml else _json_index
+    if not toml and not data:
+        data = b"{}\n"
+    spans, ends = index(data)
+    for name in values:
+        if any(other.startswith(name + ".") for other in values):
+            raise ValueError("Overlapping baseline keys")
+    edits, additions, changed = [], {}, []
+    for name, value in values.items():
+        if not re.fullmatch(_KEY, name.encode()) or type(value) not in (bool, str, int):
+            raise ValueError("Expected a scalar and a portable dotted key")
+        key = tuple(name.split("."))
+        encoded = json.dumps(value, ensure_ascii=False).encode()
+        if key in spans:
+            start, end = spans[key]
+            old = data[start:end]
+            if old.startswith((b"{", b"[")):
+                raise ValueError("Cannot replace a container")
+            current = old[1:-1].decode() if toml and old.startswith(b"'") else json.loads(old)
+            if type(current) is type(value) and current == value:
+                continue
+            edits.append((start, end, encoded))
+        else:
+            prefix = key[:-1]
+            while prefix not in ends:
+                if prefix in spans:
+                    raise ValueError("Cannot descend through a scalar")
+                prefix = prefix[:-1]
+            group = additions.setdefault(prefix, {})
+            rest = key[len(prefix):]
+            if toml:
+                group[".".join(rest)] = encoded
+            else:
+                for part in rest[:-1]:
+                    group = group.setdefault(part, {})
+                group[rest[-1]] = value
+        changed.append(name)
+    for prefix, group in additions.items():
+        pos, count = ends[prefix]
+        if toml:
+            newline = b"\r\n" if b"\r\n" in data else b"\n"
+            chunk = newline if pos and data[pos-1:pos] != b"\n" else b""
+            for name, value in group.items():
+                chunk += name.encode() + b" = " + value + newline
+        else:
+            chunk = (b"," if count else b"") + json.dumps(group, ensure_ascii=False).encode()[1:-1]
+        edits.append((pos, pos, chunk))
+    for start, end, replacement in sorted(edits, reverse=True):
+        data = data[:start] + replacement + data[end:]
+    if changed:
+        index(data)
+    return data, changed
+
+
+def inspect_baselines(config, catalog, plan=None):
+    results = {}
+    for tool in config["safetyBaseline"]:
+        item = catalog[tool]
+        path = Path.home() / item["path"]
+        try:
+            data, mode = guarded_read(path)
+            if not path.exists() and not shutil.which(tool):
+                results[tool] = {"status": "not_configured"}
+                continue
+            values = {**item["values"], **config.get("baselineValues", {}).get(tool, {})}
+            updated, changed = patch(data, values, path.suffix == ".toml")
+            results[tool] = dict(changed=changed)
+            if plan is not None and changed:
+                plan.file(path, updated, mode, original=data if path.exists() else None)
+        except (ValueError, OSError, TypeError, RecursionError) as exc:
+            if plan is not None:
+                raise
+            results[tool] = dict(status="indeterminate", reason=str(exc))
+    return results

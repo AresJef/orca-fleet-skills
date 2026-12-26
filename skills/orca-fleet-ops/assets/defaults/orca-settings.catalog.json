@@ -1,0 +1,10 @@
+{
+  "required": {
+    "agentSkillSharingEnabled": {"value": false, "page": "Settings → Agents → Skills"}
+  },
+  "optional": {
+    "theme": "Settings → Appearance",
+    "language": "Settings → General",
+    "fontSize": "Settings → Appearance"
+  }
+}
