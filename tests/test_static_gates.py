@@ -22,6 +22,21 @@ ssl stat subprocess sys tarfile tempfile threading time types unicodedata urllib
 """.split())
 
 
+def load_time_nodes(node):
+    """Include class bodies, decorators and defaults, but skip deferred function bodies."""
+    yield node
+    delayed = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+    for field, value in ast.iter_fields(node):
+        if delayed and field == "body":
+            continue
+        if isinstance(value, ast.AST):
+            yield from load_time_nodes(value)
+        elif isinstance(value, list):
+            for child in value:
+                if isinstance(child, ast.AST):
+                    yield from load_time_nodes(child)
+
+
 def imports(nodes):
     for node in nodes:
         if isinstance(node, ast.Import):
@@ -32,6 +47,50 @@ def imports(nodes):
                 raise ValueError("Unexpected relative import")
             for alias in node.names:
                 yield node.module + "." + alias.name
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                name = func.attr
+            elif isinstance(func, ast.Name):
+                name = func.id
+            else:
+                continue
+            if name not in ("import_module", "__import__"):
+                continue
+            target = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "name"), None)
+            if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                yield target.value
+
+
+def object_keys(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield key
+            yield from object_keys(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from object_keys(child)
+
+
+def markdown_targets(text):
+    fence = None
+    for line in text.splitlines():
+        if fence:
+            closing = re.fullmatch(r" {0,3}(`+|~+)\s*", line)
+            if closing and closing.group(1).startswith(fence):
+                fence = None
+            continue
+        opening = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        if opening:
+            fence = opening.group(1)
+            continue
+        definition = re.match(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", line)
+        if definition:
+            yield definition.group(1).strip("<>")
+            continue
+        for target in re.findall(r"\]\(\s*(<[^>]+>|[^\s)]+)", line):
+            yield target.strip("<>")
 
 
 def metadata(text):
@@ -106,7 +165,7 @@ class RepositoryTests(unittest.TestCase):
         for name in imports(ast.walk(common)):
             self.assertNotIn("_fleet_fs", name.split("."))
         entry = self.trees[backup.SCRIPTS / "bot_backup.py"]
-        for name in imports(entry.body):
+        for name in imports(load_time_nodes(entry)):
             self.assertIn(name.split(".")[0], STDLIB)
         for package in PACKAGES:
             scripts = package / "scripts"
@@ -129,9 +188,14 @@ class RepositoryTests(unittest.TestCase):
         self.assertFalse(any(key.startswith("schedule") for key in gov.gov.COMMANDS))
         for path in backup.SCRIPTS.rglob("*.py"):
             self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?i)v1|stateAllowlist|quarantine_review")
+        forbidden = {"orcaapp", "model", "modelreasoningeffort", "reasoningeffort",
+                     "effort", "thinking", "thinkinglevel"}
         for path in (fleet.PACKAGE / "assets").rglob("*.json"):
-            self.assertNotRegex(path.read_text(encoding="utf-8"),
-                                r'(?i)orca_app|"(?:default_?)?(?:model|(?:reasoning_?)?effort|thinking)"\s*:')
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("orca_app", text.casefold(), path)
+            for key in object_keys(json.loads(text)):
+                normalized = key.casefold().replace("_", "").replace("-", "")
+                self.assertNotIn(normalized.removeprefix("default"), forbidden, (path, key))
         helper = (gov.SCRIPTS / "_replace_self.py").read_text(encoding="utf-8")
         self.assertTrue(helper.startswith("# <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_START>>>"))
         _, marker, unique = helper.partition("# <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_END>>>")
@@ -146,7 +210,8 @@ class RepositoryTests(unittest.TestCase):
             self.assertIn("$" + package.name, interface["interface"]["default_prompt"])
             skill = package / "SKILL.md"
             text = skill.read_text(encoding="utf-8")
-            self.assertLessEqual(sum(bool(line.strip()) for line in text.splitlines()), 45)
+            limit = 40 if package == fleet.PACKAGE else 45
+            self.assertLessEqual(sum(bool(line.strip()) for line in text.splitlines()), limit)
             self.assertTrue(text.startswith("---\n"))
             header = metadata(text.split("---\n", 2)[1])
             self.assertEqual(header["name"], package.name)
@@ -158,7 +223,7 @@ class RepositoryTests(unittest.TestCase):
             docs.update({p: package for p in (package / "references").glob("*.md")})
         self.assertEqual(len(docs), 15)
         for doc, boundary in docs.items():
-            for target in re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
+            for target in markdown_targets(doc.read_text(encoding="utf-8")):
                 link = urlsplit(target)
                 if link.scheme in ("https", "http", "mailto") or target.startswith("#"):
                     continue

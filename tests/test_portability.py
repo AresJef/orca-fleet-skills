@@ -21,9 +21,14 @@ class AdvancedPlans(Sandbox):
         draft = fleet.ops.catalog("config.example")
         draft["hosts"]["selected"] = HOSTS
         draft["skills"] = [draft["examples"]["registration"]]
-        fleet.write(c.overlay, dict(localVenv={"example-skill": draft["examples"]["localVenv"]}))
         fleet.write(c.draft, draft)
+        baseline = c.call(*c.setup, "--dry-run")
+        overlay = dict(localVenv={"example-skill": draft["examples"]["localVenv"]})
+        fleet.write(c.overlay, overlay)
         plan = c.call(*c.setup, "--dry-run")
+        self.assertNotEqual(plan["effective_sha256"], baseline["effective_sha256"])
+        expected = dict(draft, **overlay)
+        self.assertEqual(plan["effective_sha256"], fleet.tx.digest(expected))
         self.assertEqual(plan["hosts"]["selected"], HOSTS)
         self.assertIs(plan["modules"]["safety_baseline"], True)
         self.assertRegex(plan["plan_digest"], "^[a-f0-9]{64}$")
@@ -44,6 +49,9 @@ class AdvancedPlans(Sandbox):
         self.assertEqual(digest, plan["plan_sha256"])
         self.assertEqual(gov.gov.common.compute_plan_sha256(record), digest)
         self.assertEqual(len(record["items"]), 1)
+        for key in ("templateSources", "templateOverrides", "minCliVersions", "skillSources", "hosts"):
+            self.assertEqual(record["effective"][key], c.config[key])
+            self.assertEqual(plan["effective"][key], c.config[key])
         self.assertFalse(c.conf.exists())
 
     def test_backup(self):

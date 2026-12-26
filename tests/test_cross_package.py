@@ -1,4 +1,5 @@
 """Installed combinations and kernel resources shared across package boundaries."""
+from contextlib import ExitStack
 import itertools
 import json
 import os
@@ -32,18 +33,25 @@ class SurveyTests(Sandbox):
         for mode, count in itertools.product(("bot", "global"), range(1, 4)):
             folder = (case.alpha if mode == "bot" else case.home / ".agents") / "skills"
             for group in itertools.combinations(ENTRIES, count):
-                with self.subTest(mode=mode, packages=[p.name for p, _, _ in group]):
+                with self.subTest(mode=mode, packages=[p.name for p, _, _ in group]), ExitStack() as cleanup:
                     projection = None
-                    for package, script, scan in group:
+                    for index, (package, script, scan) in enumerate(group):
                         target = folder / package.name
                         shutil.copytree(package, target, ignore=shutil.ignore_patterns("tests"))
+                        cleanup.callback(shutil.rmtree, target)
                         entry = target / "scripts" / script
+                        start = len(backup.read(case.db)["calls"])
                         local = case.call(*scan.split(), "--local-only", script=entry)
                         self.assertEqual(set(local), backup.LOCAL_KEYS)
                         self.assertEqual((local["package"], local["install_mode"], local["config_state"]),
                                          (package.name, mode, "absent"))
+                        local_calls = backup.read(case.db)["calls"]
+                        self.assertNotIn(["host", "list"], [c["args"][:2] for c in local_calls[start:]])
                         flags = ["--survey-stdin"] if projection else []
                         result = case.call(*scan.split(), *flags, data=projection, script=entry)
+                        added = backup.read(case.db)["calls"][len(local_calls):]
+                        discoveries = [c for c in added if c["args"][:2] == ["host", "list"]]
+                        self.assertEqual(len(discoveries), 0 if projection else 1, (package.name, discoveries))
                         for marker in ("specialty", "private-marker", "raw-marker"):
                             self.assertNotIn(marker, json.dumps([local, result]))
                         if package == fleet.PACKAGE:
@@ -53,15 +61,18 @@ class SurveyTests(Sandbox):
                                 self.assertEqual(result["survey"], projection)
                             projection = result["survey"]
                         elif projection:
-                            self.assertEqual([h["id"] for h in result["hosts"]],
-                                             [h["id"] for h in projection["hosts"]])
+                            fields = ("id", "kind", "platform", "online", "machineName")
+                            expected = [{k: row[k] for k in fields if k in row} for row in projection["hosts"]]
+                            self.assertEqual(result["hosts"], expected)
+                        if index == 0 and count > 1:
+                            # Only the in-memory survey knows this peer. Rediscovery cannot reproduce it.
+                            projection["hosts"].append(dict(id="host-peer", kind="environment",
+                                                            platform="linux", online=True))
                         if count == 1:
                             for bad in (dict(bots=[]), dict(hosts=[dict(kind="local", id="local",
                                                                         specialty="private-marker")])):
                                 case.call(*scan.split(), "--survey-stdin", data=bad, script=entry, rc=1)
                         self.assertEqual(list(scratch.iterdir()), [])
-                    for package, _, _ in group:
-                        shutil.rmtree(folder / package.name)
 
 
 class PhysicalLocks(Sandbox):
