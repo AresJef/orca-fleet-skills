@@ -1347,7 +1347,7 @@ def rescue(req, own_id, apply, lock):
     skill = m["kind"] == "private_skill"
     require(all(req[k] == m[k] for k in ("env_id", "platform", "kind", "bot_id")),
             "Wrong transaction target")
-    other = paired_ledger(m) if not skill or m["target_self"] else None
+    other = paired_ledger(m) if cleanup or not skill or m["target_self"] else None
     recovering = m["decision"] == "prepared" or pending or (other is not None and other != m)
     if recovering:
         require(action == "rollback", "Unsettled transaction")
@@ -1400,14 +1400,20 @@ def rescue(req, own_id, apply, lock):
             require(load_manifest(m["tx_id"]) == m, "Target changed")
             clear_stage(m)
         ledger = ledger_path(m)
-        if ledger.exists():
-            require(read_json(ledger) == m, "Ledger drift")
-            ledger.unlink()
+        require(ledger.exists() and read_json(ledger) == m, "Ledger drift")
+        # A read-only parent can still contain a writable package tree. Check
+        # removal permissions before rmtree can destroy part of the first backup.
+        if os.name != "nt":
+            for directory in (root.parent, root, backup_path(m).parent, ledger.parent):
+                if not os.access(directory, os.W_OK | os.X_OK):
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(directory))
+        shutil.rmtree(root)
+        require(not os.path.lexists(root), "Incomplete backup cleanup")
         if m["env_id"] != "local":
             receipts = ensure_private_dir(backup_root().parent / "cleanup-receipts")
             atomic_write_json(receipts / (m["tx_id"] + ".json"),
                               dict(integrity=m["integrity"], plan_sha256=req["plan_sha256"]))
-        shutil.rmtree(tx_root(m["tx_id"]))
+        ledger.unlink()
         return dict(decision="cleaned", tx_id=m["tx_id"])
     if m["kind"] == "private_skill":
         if live in Path.cwd().parents or Path.cwd() == live:
