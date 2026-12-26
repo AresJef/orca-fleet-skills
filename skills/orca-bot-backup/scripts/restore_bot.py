@@ -763,23 +763,36 @@ class MirrorConflict(ValueError):
         super().__init__("MIRROR_SYNC_CONFLICT")
 
 
-def check_mirror_conflicts(folder, files):
-    """Check the entire claimed mirror before changing even ordinary extras."""
+def conflict_path(relative):
+    return any(marker in part.casefold() for part in relative.parts for marker in CONFLICT_SUFFIXES)
+
+
+def check_mirror_conflicts(folder, files, *, remove_all=False):
+    """Classify one enumeration. Only returned paths are eligible for cleanup."""
     validate_no_link_ancestors(folder)
+    extras, empty_dirs = [], []
     if not folder.exists():
-        return
+        return extras, empty_dirs
     directories = {parent.as_posix() for name in files for parent in Path(name).parents}
     pending = [folder]
     while pending:
         for item in pending.pop().iterdir():
             validate_no_link_ancestors(item)
-            directory = item.is_dir()
-            if any(marker in item.name.casefold() for marker in CONFLICT_SUFFIXES):
-                known = directories if directory else files
-                if item.relative_to(folder).as_posix() not in known:
-                    raise MirrorConflict()
-            if directory:
+            relative = item.relative_to(folder)
+            name = relative.as_posix()
+            if item.is_dir():
+                if name not in directories:
+                    if conflict_path(relative):
+                        raise MirrorConflict()
+                    empty_dirs.append(item)
                 pending.append(item)
+            else:
+                ensure_single_hardlink(item)
+                if conflict_path(relative) and (name not in files or fingerprint(item) != expected(files[name])):
+                    raise MirrorConflict()
+                if name not in files and (remove_all or name != "bundle.json"):
+                    extras.append(item)
+    return extras, list(reversed(empty_dirs))
 
 
 def verify_latest_mirror(folder, bundle):

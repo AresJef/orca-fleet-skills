@@ -101,24 +101,52 @@ def inspect(root, writer, pending=None):
     return ("owned" if table["writer_identity"] == writer else "foreign"), table
 
 
-def diff_sync_latest_dir(folder, bundle, files, stage):
-    fs.check_mirror_conflicts(folder, bundle["files"])
-    fs.ensure_private_dir(folder)
-    for item in list(fs.tree_files(folder)):
-        if item.name != "bundle.json" or item.parent != folder:
-            if item.relative_to(folder).as_posix() not in files:
-                item.unlink()
-    for directory, children, _ in os.walk(folder, topdown=False):
-        for child in children:
-            path = fs.validate_no_link_ancestors(Path(directory) / child)
-            if not any(path.iterdir()):
+def cleanup_mirror(folder, manifest, *, remove_all=False):
+    extras, directories = fs.check_mirror_conflicts(folder, manifest, remove_all=remove_all)
+    if remove_all:
+        directories.append(folder)
+    try:
+        for path in extras + directories:
+            if fs.conflict_path(path.relative_to(folder)):
+                raise fs.MirrorConflict()
+            fs.validate_no_link_ancestors(path)
+            if path.is_dir():
                 path.rmdir()
+            else:
+                fs.ensure_single_hardlink(path)
+                path.unlink()
+    except OSError:
+        # A sync client can populate a previously empty directory during cleanup.
+        fs.check_mirror_conflicts(folder, manifest)
+        raise
+    # A late arrival is never added to the deletion plan.
+    fs.check_mirror_conflicts(folder, manifest)
+
+
+def diff_sync_latest_dir(folder, bundle, files, stage):
+    fs.ensure_private_dir(folder)
+    cleanup_mirror(folder, bundle["files"])
     for name, meta in bundle["files"].items():
         dest = fs.validate_no_link_ancestors(folder / name)
-        if fs.fingerprint(dest) != fs.expected(meta):
+        current = fs.fingerprint(dest)
+        if current != fs.expected(meta):
+            if current is not None and fs.conflict_path(Path(name)):
+                raise fs.MirrorConflict()
             dest.parent.mkdir(parents=True, exist_ok=True)
             fs.verify_data(files[name], meta)
-            fs.atomic_write_bytes(dest, files[name], mode=meta["mode"], staging_dir=stage, retries=3)
+            if fs.conflict_path(Path(name)):
+                # A sync client may win the race after the fingerprint check.
+                try:
+                    with dest.open("xb") as stream:
+                        if os.name != "nt":
+                            os.fchmod(stream.fileno(), meta["mode"])
+                        stream.write(files[name])
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                except FileExistsError as error:
+                    raise fs.MirrorConflict() from error
+            else:
+                fs.atomic_write_bytes(dest, files[name], mode=meta["mode"], staging_dir=stage, retries=3)
     fs.atomic_write_json(folder / "bundle.json", bundle, staging_dir=stage, retries=3)
     fs.verify_latest_mirror(folder, bundle)
 
@@ -229,16 +257,17 @@ def revert_bot(root, stage, slug, entry):
     previous = entry["previous"]
     folder = root / "latest" / slug
     fs.check_mirror_conflicts(folder, previous["bundle"]["files"] if previous else {})
-    if previous:
+    if previous and entry.get("conflict"):
+        # Leave a manually resolved mirror for the next normal sync. Rebuilding
+        # from the old archive could recreate a conflict the user just removed.
+        fs.check_mirror_conflicts(folder, entry["record"]["bundle"]["files"])
+    elif previous:
         archive = verified(root, previous["snapshots"][0])
         bundle, files = fs.read_archive(archive)
         fs.require(bundle == previous["bundle"], "ARCHIVE_BUNDLE_CHANGED")
         diff_sync_latest_dir(folder, bundle, files, stage)
     elif folder.exists():
-        for item in list(fs.tree_files(folder)):
-            item.unlink()
-        for directory, _, _ in os.walk(folder, topdown=False):
-            Path(directory).rmdir()
+        cleanup_mirror(folder, {}, remove_all=True)
     if entry["temporary"]:
         snap = entry["record"]["snapshots"][0]
         if snapshot_path(root, snap).exists():
@@ -254,6 +283,7 @@ def replay(root, wal, writer, alerts, batch=None):
     old_hash = journal["original_sha"]
     new = journal.get("new_status")
     published = new is not None and compute_plan_sha256(current) == compute_plan_sha256(new)
+    conflicts = set()
     if not published:
         fs.require(fs.sha256_file(status) == old_hash, "WAL_TABLE_CHANGED")
         stage = stage_root(root, current, {entry["temporary"] for entry in commits.values()})
@@ -269,7 +299,11 @@ def replay(root, wal, writer, alerts, batch=None):
                 files = batch[slug][1] if batch else None
                 publish_bot(root, stage, slug, entry, files)
             except (OSError, ValueError, tarfile.TarError, EOFError) as error:
-                if not isinstance(error, fs.MirrorConflict):
+                if isinstance(error, fs.MirrorConflict):
+                    entry["conflict"] = True
+                    conflicts.add(slug)
+                    alerts.append(dict(code=str(error), slug=slug))
+                else:
                     alerts.append(dict(code="BOT_COMMIT_FAILED", slug=slug))
                 entry.update(failed=True, mirror_synced=False)
                 new["hosts"].pop(entry["record"]["bundle"]["host_id"], None)
@@ -292,10 +326,16 @@ def replay(root, wal, writer, alerts, batch=None):
     for slug, entry in commits.items():
         if entry.get("failed"):
             fs.require(new["bots"].get(slug) == entry["previous"], "WAL_MISMATCH")
+            if slug in conflicts:
+                repairs_pending = True
+                continue
             try:
                 revert_bot(root, fs.ensure_private_dir(root / fs.STAGING_REL), slug, entry)
             except fs.MirrorConflict as error:
                 alerts.append(dict(code=str(error), slug=slug))
+                if not entry.get("conflict"):
+                    entry["conflict"] = True
+                    fs.atomic_write_json(wal, journal)
                 repairs_pending = True
             except (OSError, ValueError, tarfile.TarError, EOFError):
                 alerts.append(dict(code="MIRROR_REPAIR_PENDING", slug=slug))
@@ -311,6 +351,9 @@ def replay(root, wal, writer, alerts, batch=None):
                         verified(root, retained)
             except fs.MirrorConflict as error:
                 alerts.append(dict(code=str(error), slug=slug))
+                if not entry.get("conflict"):
+                    entry["conflict"] = True
+                    fs.atomic_write_json(wal, journal)
                 repairs_pending = True
                 continue
             except (KeyError, OSError, ValueError):

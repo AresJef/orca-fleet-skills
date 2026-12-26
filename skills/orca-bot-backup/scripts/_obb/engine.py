@@ -394,6 +394,8 @@ def collect_host(host, bots, settings, table, root, write, tracker):
                     manifest = reply["files"]
                     schedules = reply["schedules"]
                 fs.plan_restore_paths(manifest)
+                if manifest != previous.get("files"):
+                    fs.check_mirror_conflicts(root / "latest" / slug, manifest)
                 tools = run(["bot", "tools", "--bot", bot["name"]], environment=key)
                 schedules = sorted(schedules, key=digest)
                 probe.scan_bytes("tools.json", json.dumps([tools, schedules], ensure_ascii=False).encode())

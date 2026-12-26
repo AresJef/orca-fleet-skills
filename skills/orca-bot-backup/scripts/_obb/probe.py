@@ -486,40 +486,73 @@ def clear_pending_intent(lock):
 import contextlib
 
 ROOTS = ("SOUL.md", "MEMORY.md", "memory", "skills", "config")
+CREDENTIAL_NAME = (
+    r"(?:password|passwd|secret|token|credential|"
+    r"(?:api|access|signing|private|hmac|auth|encryption|master)[_-]?key)")
+CREDENTIAL_KEY = re.compile(CREDENTIAL_NAME + r"(?:s[\w-]*|[_-]?(?:by|for|map)[\w-]*)?$", re.I)
+REPO_KEYS = ("repo", "repository", "github_repo", "github-repo")
+COMMIT_KEY = re.compile(r"(?:(?:git|commit)[_-]?)?(?:ref|revision|commit|sha(?:1|256)?)$", re.I)
 SECRET = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?:sk-|gh[opusr]_|xox[baprs]-)[\w-]{8,}"
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}|Bearer\s+[\w.+/=-]{8,}"
-    r"|[\w.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?key|token|credential)"
+    r"|[\w.-]*" + CREDENTIAL_NAME +
     r"""["']?\s*[:=]\s*(?:["'][^"'\r\n]{3,}["']|[\w+/@=-]{8,}(?=\s|$|[,;]))""", re.I)
 ASSIGNMENT = re.compile(r"""([\w.-]+)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_-]{24,}(?:\.[A-Za-z0-9_.-]+)?)""")
 
 
+def public_assignment(key, value):
+    if re.fullmatch("[a-f0-9]{64}", value):
+        return True
+    if COMMIT_KEY.fullmatch(key) and re.fullmatch("[a-f0-9]{40}", value):
+        return True
+    if key in ("hostMcpWorkspaceKey", "folder"):
+        return bool(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value))
+    if key.casefold() not in REPO_KEYS:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}/[A-Za-z0-9_.-]{1,100}", value):
+        return False
+    # An unseparated mixed-case pair can also be a Base64 credential.
+    if value.endswith(("/.", "/..")):
+        return False
+    if any(char in value for char in "-_.") or value.islower() or value.isupper():
+        return True
+    # Recognize ordinary capitalized words, without arbitrary case alternation.
+    return all(re.fullmatch(r"[a-z]*(?:[A-Z][a-z]{2,})*", part) for part in value.split("/"))
+
+
+def credential_block(text):
+    """Recognize indented credential mappings without treating YAML as JSON."""
+    level = None
+    for line in text.lstrip("\ufeff").splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if level is not None and indent > level:
+            return True
+        level = None
+        header = re.fullmatch(r"""(?:-\s+)?["']?([\w.-]+)["']?\s*:\s*(?:#.*)?""", stripped)
+        if header and CREDENTIAL_KEY.search(header[1]):
+            level = indent
+    return False
+
+
 def sensitive(text):
-    if SECRET.search(text):
+    if SECRET.search(text) or ("\n" in text or "\r" in text) and credential_block(text):
         return True
     for match in ASSIGNMENT.finditer(text):
         key, value = match.groups()
         if CREDENTIAL_KEY.search(key):
             return True
         if match.end() == len(text) or text[match.end()] in "\t\n\r ,;\"'[]{}()":
-            if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value):
+            if public_assignment(key, value):
                 continue
-            # Orca exposes a workspace UUID, sometimes prefixed by "folder:".
-            if (key in ("hostMcpWorkspaceKey", "folder")
-                    and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value)):
-                continue
-            if (key.casefold() in ("repo", "repository", "github_repo", "github-repo")
-                    and re.fullmatch(r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}/[A-Za-z0-9_.-]{1,100}", value)
-                    and not value.endswith(("/.", "/.."))):
-                continue
+        if key.casefold() in REPO_KEYS and len(set(value)) >= 15:
+            return True
         if (not value.startswith("/") and len(set(value)) >= 15
                 and (any(ch.isdigit() for ch in value) or not value.isupper())):
             return True
     return False
-
-
-CREDENTIAL_KEY = re.compile(
-    r"(?:password|passwd|secret|api[_-]?key|access[_-]?key|token|credential)s?$", re.I)
 
 
 TOKEN_COUNT = re.compile(
