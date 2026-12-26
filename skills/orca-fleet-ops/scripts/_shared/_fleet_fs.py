@@ -63,20 +63,28 @@ def _windows_long_path(path):
         raise OSError("Cannot expand Windows path")
     if not os.path.samestat(before, os.lstat(prefix)):
         raise ValueError("Path replaced during expansion")
-    return Path(buffer.value) / path.relative_to(prefix)
+    long_prefix = Path(buffer.value)
+    return long_prefix / path.relative_to(prefix), prefix, long_prefix, before
 
 
 def canonical_no_link_path(path):
     path = validate_no_link_ancestors(path)
-    expected = _windows_long_path(path) if os.name == "nt" else path
+    expected = path
+    if os.name == "nt":
+        expected, prefix, long_prefix, original = _windows_long_path(path)
     resolved = path.resolve()
     if resolved != expected:
         raise ValueError("Path changed during validation")
     if os.name == "nt":
         validate_no_link_ancestors(resolved)
         validate_no_link_ancestors(path)
-        if _windows_long_path(path) != resolved or resolved.resolve() != resolved:
+        if _windows_long_path(path)[0] != resolved or resolved.resolve() != resolved:
             raise ValueError("Path changed during expansion")
+        # A missing suffix can appear during validation. Compare the original
+        # prefix under both spellings even if the second expansion went deeper.
+        for spelling in (prefix, long_prefix):
+            if not os.path.samestat(original, os.lstat(spelling)):
+                raise ValueError("Path replaced during validation")
     return resolved
 
 
@@ -133,6 +141,7 @@ def _windows_security_api():
                                            pointer, pointer, pointer]),
         (api.SetNamedSecurityInfoW, word, [c_wchar_p, word, word, pointer, pointer,
                                            pointer, pointer]),
+        (api.GetSecurityDescriptorControl, c_int, [pointer, pointer, pointer]),
         (api.EqualSid, c_int, [pointer, pointer]),
         (api.IsWellKnownSid, c_int, [pointer, word]),
         (api.GetAce, c_int, [pointer, word, pointer]),
@@ -167,12 +176,16 @@ def _set_private_dacl(api, path, user, default_owner, directory):
             raise ctypes.WinError()
     validate_no_link_ancestors(path)
     # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    # Inheritable ACEs may propagate to existing children, even with a
+    # protected parent. Never rewrite a populated directory by name.
+    if directory and next(path.iterdir(), None) is not None:
+        raise PermissionError(f"Cannot safely propagate permissions below {path}")
     error = api.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
     if error:
         raise ctypes.WinError(error)
 
 
-def _windows_acl(path, *, repair=False, created=False, fd=None):
+def _windows_acl(path, *, repair=False, created=False, fd=None, require_protected=False):
     from ctypes import byref, c_void_p, c_uint32
     api, kernel = _windows_security_api()
     owner, acl, descriptor, token = (c_void_p() for _ in range(4))
@@ -215,6 +228,14 @@ def _windows_acl(path, *, repair=False, created=False, fd=None):
         if not (api.EqualSid(owner, user) or api.EqualSid(owner, default_owner)):
             raise PermissionError(path)
         tighten = created
+        if repair or require_protected:
+            control, revision = ctypes.c_ushort(), c_uint32()
+            if not api.GetSecurityDescriptorControl(descriptor, byref(control), byref(revision)):
+                raise ctypes.WinError()
+            if not control.value & 0x1000:  # SE_DACL_PROTECTED
+                if require_protected:
+                    raise PermissionError(f"Unprotected DACL: {path}")
+                tighten = True
         for index in range(ctypes.c_ushort.from_address(acl.value + 4).value):
             ace = c_void_p()
             if not api.GetAce(acl, index, byref(ace)):
@@ -225,7 +246,8 @@ def _windows_acl(path, *, repair=False, created=False, fd=None):
             if kind != 0:
                 raise PermissionError(path)
             sid = c_void_p(ace.value + 8)
-            if (api.EqualSid(user, sid) or api.EqualSid(default_owner, sid)
+            # OWNER RIGHTS represents the already verified object owner.
+            if (api.IsWellKnownSid(sid, 71) or api.EqualSid(user, sid) or api.EqualSid(default_owner, sid)
                     or api.IsWellKnownSid(sid, 22) or api.IsWellKnownSid(sid, 26)):
                 continue
             if not repair or not flags & 0x10:  # Never rewrite an explicit foreign grant.
@@ -242,11 +264,11 @@ def _windows_acl(path, *, repair=False, created=False, fd=None):
             kernel.CloseHandle(handle)
 
 
-def verify_private_owner_acl(path):
+def verify_private_owner_acl(path, *, require_protected=False):
     path = validate_no_link_ancestors(path)
     st = os.lstat(path)
     if os.name == "nt":
-        _windows_acl(path)
+        _windows_acl(path, require_protected=require_protected)
     elif st.st_uid != os.geteuid() or st.st_mode & 0o022:
         raise PermissionError(path)
 
@@ -262,7 +284,7 @@ def ensure_private_dir(path):
         created = False
     if os.name == "nt":
         _windows_acl(validate_no_link_ancestors(path), repair=True, created=created)
-    verify_private_owner_acl(path)
+    verify_private_owner_acl(path, require_protected=True)
     if os.name != "nt" and stat.S_IMODE(os.lstat(path).st_mode) != 0o700:
         os.chmod(path, 0o700)
     return path
@@ -332,7 +354,7 @@ class KernelFileLock:
                 _windows_acl(self.path, repair=True, created=created, fd=self.fd)
             else:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-            verify_private_owner_acl(self.path)
+            verify_private_owner_acl(self.path, require_protected=True)
             if os.name != "nt" and os.fstat(self.fd).st_mode & 0o077:
                 raise PermissionError("Lock file must be private")
             if os.name == "nt":

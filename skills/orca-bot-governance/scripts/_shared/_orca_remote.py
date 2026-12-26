@@ -114,6 +114,8 @@ class RemoteSessionTracker:
         self._verified = set()
         self._errors = {}
         self._creating = 0
+        self._unconfirmed_creates = []
+        self._interpreters = set()
         self._changed = threading.Condition(self._lock)
 
     def register(self, host_id, handle):
@@ -135,20 +137,43 @@ class RemoteSessionTracker:
         with self._lock:
             return sorted(self._handles)
 
+    def expect_interpreter_cleanup(self, host_id, handle):
+        """Register before launch so a concurrent sweep cannot miss the server."""
+        with self._lock:
+            if self._closed or (host_id, handle) not in self._handles:
+                raise RuntimeError("Terminal no longer available")
+            self._interpreters.add((host_id, handle))
+
+    def mark_interpreter_clean(self, host_id, handle):
+        with self._lock:
+            self._interpreters.discard((host_id, handle))
+
     def create(self, host_id, *, shell=None, deadline=None):
         worktree = select_host_worktree(host_id, deadline=deadline)
         args = ["terminal", "create", "--worktree", worktree]
         if shell:
             args.extend(["--shell", shell])
+        request_id = uuid.uuid4().hex
         with self._lock:
             if self._closed:
                 raise RuntimeError("Session closed")
             self._creating += 1
         try:
-            result = run_orca_routed(args, environment=host_id, timeout=_remaining(deadline, 30.0))
-            handle = result["terminal"]["handle"]
-            self.register(host_id, handle)
-            return handle
+            timeout = _remaining(deadline, 30.0)
+            try:
+                result = run_orca_routed(args, environment=host_id, timeout=timeout)
+                handle = result["terminal"]["handle"]
+                self.register(host_id, handle)
+                return handle
+            except FileNotFoundError:
+                # Local executable resolution failed before dispatch.
+                raise
+            except BaseException as exc:
+                # Losing a reply cannot prove that the host rolled back create.
+                with self._lock:
+                    self._unconfirmed_creates.append(dict(
+                        host_id=host_id, request_id=request_id, error=type(exc).__name__))
+                raise
         finally:
             with self._changed:
                 self._creating -= 1
@@ -213,7 +238,11 @@ class RemoteSessionTracker:
         with self._lock:
             errors = [dict(host_id=host, handle=handle, errors=list(messages))
                       for (host, handle), messages in sorted(self._errors.items())]
-            return dict(verified_clean=not self._handles and not self._creating,
+            clean = not (self._handles or self._creating or self._unconfirmed_creates
+                         or self._interpreters)
+            return dict(verified_clean=clean,
+                        create_unverified=[dict(row) for row in self._unconfirmed_creates],
+                        interpreter_unverified=sorted(self._interpreters),
                         remaining=sorted(self._handles), closed=sorted(self._verified),
                         creating=self._creating, errors=errors)
 
@@ -479,6 +508,7 @@ class RemoteHostSession:
             else:
                 command = " ".join(map(shlex.quote, [self.python_exe, "-I", "-B", "-S", "-u",
                                                      "-c", bootstrap, self.nonce]))
+            self.tracker.expect_interpreter_cleanup(self.environment, self.handle)
             self._send(command)
             self._wait("READY" + self.nonce)
             self.ready = True
@@ -550,6 +580,7 @@ class RemoteHostSession:
                 self.timeout = _remaining(self.deadline, self.timeout)
                 self.deadline = None
                 self._wait("BYE" + self.nonce)
+                self.tracker.mark_interpreter_clean(self.environment, self.handle)
                 acknowledged = True
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
             error = str(exc)
