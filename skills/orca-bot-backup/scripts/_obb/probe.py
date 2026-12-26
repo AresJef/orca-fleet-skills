@@ -484,7 +484,6 @@ def clear_pending_intent(lock):
 # <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_END>>>
 
 import contextlib
-import sqlite3
 
 ROOTS = ("SOUL.md", "MEMORY.md", "memory", "skills", "config")
 SECRET = re.compile(
@@ -492,15 +491,28 @@ SECRET = re.compile(
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}|Bearer\s+[\w.+/=-]{8,}"
     r"|[\w.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?key|token|credential)"
     r"""["']?\s*[:=]\s*(?:["'][^"'\r\n]{3,}["']|[\w+/@=-]{8,}(?=\s|$|[,;]))""", re.I)
-ASSIGNMENT = re.compile(r"""[\w.-]+["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_-]{24,})""")
+ASSIGNMENT = re.compile(r"""([\w.-]+)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=_-]{24,}(?:\.[A-Za-z0-9_.-]+)?)""")
 
 
 def sensitive(text):
     if SECRET.search(text):
         return True
     for match in ASSIGNMENT.finditer(text):
-        value = match[1]
-        if (not value.startswith("/") and len(set(value)) >= 15 and not re.fullmatch("[a-f0-9]{64}", value)
+        key, value = match.groups()
+        if CREDENTIAL_KEY.search(key):
+            return True
+        if match.end() == len(text) or text[match.end()] in "\t\n\r ,;\"'[]{}()":
+            if re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value):
+                continue
+            # Orca exposes a workspace UUID, sometimes prefixed by "folder:".
+            if (key in ("hostMcpWorkspaceKey", "folder")
+                    and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value)):
+                continue
+            if (key.casefold() in ("repo", "repository", "github_repo", "github-repo")
+                    and re.fullmatch(r"[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}/[A-Za-z0-9_.-]{1,100}", value)
+                    and not value.endswith(("/.", "/.."))):
+                continue
+        if (not value.startswith("/") and len(set(value)) >= 15
                 and (any(ch.isdigit() for ch in value) or not value.isupper())):
             return True
     return False
@@ -538,7 +550,7 @@ def scan_json(text):
         item, scope = pending.pop()
         if isinstance(item, tuple):
             for key, child in item:
-                if sensitive(key):
+                if sensitive(key) or isinstance(child, str) and sensitive(key + "=" + child):
                     raise ValueError("SECRET_DETECTED")
                 name = key.casefold().replace("_", "").replace("-", "")
                 # Count metadata still receives ordinary content checks and
@@ -574,22 +586,26 @@ def scan_bytes(rel_path, data, allowlist=()):
 
 
 def active_profile():
-    if os.name == "nt":
-        base = Path(os.environ["APPDATA"])
+    override = os.getenv("ORCA_USER_DATA_PATH")
+    if override:
+        folder = Path(override)
+    elif os.name == "nt":
+        folder = Path(os.environ["APPDATA"]) / "orca"
     elif sys.platform == "darwin":
-        base = Path.home() / "Library/Application Support"
+        folder = Path.home() / "Library/Application Support/orca"
     else:
-        base = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
-    folder = Path(os.getenv("ORCA_USER_DATA_PATH") or base / "orca")
-    path = canonical_no_link_path(folder / "profile-state.db")
-    if not path.exists():
-        return None
-    ensure_single_hardlink(path)
-    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        profiles = db.execute("SELECT id FROM profiles WHERE active=1").fetchall()
-        if len(profiles) != 1:
-            raise ValueError("AMBIGUOUS_PROFILE")
-        return profiles[0][0]
+        folder = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "orca"
+    path = canonical_no_link_path(folder / "orca-profile-index.json")
+    try:
+        ensure_single_hardlink(path)
+    except FileNotFoundError:
+        return "local-default"
+    index = _parse_json(path.read_text(encoding="utf-8"))
+    profile = index.get("activeProfileId") if isinstance(index, dict) else None
+    if (not isinstance(profile, str) or not profile.strip()
+            or len(validate_portable_relpath(profile).parts) != 1):
+        raise ValueError("AMBIGUOUS_PROFILE")
+    return profile
 
 
 def identity(folder):
@@ -609,7 +625,7 @@ def locate(bot_id, name):
             record = identity(folder)
         except (OSError, ValueError):
             continue
-        if not isinstance(record, dict) or record.get("profileId", profile) != profile:
+        if not isinstance(record, dict) or record.get("profileId", "local-default") != profile:
             continue
         if record.get("id") == bot_id or record.get("name") == name:
             matches.append((folder, record))

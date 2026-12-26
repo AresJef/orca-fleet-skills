@@ -758,8 +758,33 @@ def expected(meta):
     return [meta["sha256"], meta["mode"] if os.name == "posix" else None]
 
 
+class MirrorConflict(ValueError):
+    def __init__(self):
+        super().__init__("MIRROR_SYNC_CONFLICT")
+
+
+def check_mirror_conflicts(folder, files):
+    """Check the entire claimed mirror before changing even ordinary extras."""
+    validate_no_link_ancestors(folder)
+    if not folder.exists():
+        return
+    directories = {parent.as_posix() for name in files for parent in Path(name).parents}
+    pending = [folder]
+    while pending:
+        for item in pending.pop().iterdir():
+            validate_no_link_ancestors(item)
+            directory = item.is_dir()
+            if any(marker in item.name.casefold() for marker in CONFLICT_SUFFIXES):
+                known = directories if directory else files
+                if item.relative_to(folder).as_posix() not in known:
+                    raise MirrorConflict()
+            if directory:
+                pending.append(item)
+
+
 def verify_latest_mirror(folder, bundle):
     validate_bundle(bundle)
+    check_mirror_conflicts(folder, bundle["files"])
     actual = {p.relative_to(folder).as_posix() for p in tree_files(folder)}
     require(actual == set(bundle["files"]) | {"bundle.json"}, "MIRROR_SET_MISMATCH")
     current = read_strict_json(folder / "bundle.json", require_single_link=True)

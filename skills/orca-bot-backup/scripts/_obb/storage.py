@@ -102,6 +102,7 @@ def inspect(root, writer, pending=None):
 
 
 def diff_sync_latest_dir(folder, bundle, files, stage):
+    fs.check_mirror_conflicts(folder, bundle["files"])
     fs.ensure_private_dir(folder)
     for item in list(fs.tree_files(folder)):
         if item.name != "bundle.json" or item.parent != folder:
@@ -174,6 +175,7 @@ def prepare(root, stage, old, batch, policy, alerts):
     for slug, (bundle, files) in batch.items():
         previous = old["bots"].get(slug)
         try:
+            fs.check_mirror_conflicts(root / "latest" / slug, previous["bundle"]["files"] if previous else {})
             history = previous["snapshots"][:] if previous else []
             for snap in history:
                 verified(root, snap)
@@ -186,12 +188,17 @@ def prepare(root, stage, old, batch, policy, alerts):
             commits[slug] = dict(record=dict(bundle=bundle, snapshots=keep), previous=previous,
                                  temporary=history[0]["name"] if fresh else None, mirror_synced=False,
                                  delete=[s for s in history if s not in keep])
+        except fs.MirrorConflict as error:
+            alerts.append(dict(code=str(error), slug=slug))
         except (OSError, ValueError, tarfile.TarError, EOFError):
             alerts.append(dict(code="BOT_COMMIT_FAILED", slug=slug))
     return commits
 
 
 def publish_bot(root, stage, slug, entry, files):
+    folder = root / "latest" / slug
+    previous = entry["previous"]
+    fs.check_mirror_conflicts(folder, previous["bundle"]["files"] if previous else {})
     record = entry["record"]
     snap = record["snapshots"][0]
     path = snapshot_path(root, snap)
@@ -204,11 +211,12 @@ def publish_bot(root, stage, slug, entry, files):
             os.replace(temp, path)
     if files is None:
         verified(root, snap)
-    folder = root / "latest" / slug
     bundle = record["bundle"]
     try:
         fs.verify_latest_mirror(folder, bundle)
         return
+    except fs.MirrorConflict:
+        raise
     except (OSError, ValueError, KeyError, TypeError):
         pass
     if files is None or not entry["temporary"]:
@@ -220,6 +228,7 @@ def publish_bot(root, stage, slug, entry, files):
 def revert_bot(root, stage, slug, entry):
     previous = entry["previous"]
     folder = root / "latest" / slug
+    fs.check_mirror_conflicts(folder, previous["bundle"]["files"] if previous else {})
     if previous:
         archive = verified(root, previous["snapshots"][0])
         bundle, files = fs.read_archive(archive)
@@ -259,8 +268,9 @@ def replay(root, wal, writer, alerts, batch=None):
             try:
                 files = batch[slug][1] if batch else None
                 publish_bot(root, stage, slug, entry, files)
-            except (OSError, ValueError, tarfile.TarError, EOFError):
-                alerts.append(dict(code="BOT_COMMIT_FAILED", slug=slug))
+            except (OSError, ValueError, tarfile.TarError, EOFError) as error:
+                if not isinstance(error, fs.MirrorConflict):
+                    alerts.append(dict(code="BOT_COMMIT_FAILED", slug=slug))
                 entry.update(failed=True, mirror_synced=False)
                 new["hosts"].pop(entry["record"]["bundle"]["host_id"], None)
                 fs.atomic_write_json(wal, journal)
@@ -284,6 +294,9 @@ def replay(root, wal, writer, alerts, batch=None):
             fs.require(new["bots"].get(slug) == entry["previous"], "WAL_MISMATCH")
             try:
                 revert_bot(root, fs.ensure_private_dir(root / fs.STAGING_REL), slug, entry)
+            except fs.MirrorConflict as error:
+                alerts.append(dict(code=str(error), slug=slug))
+                repairs_pending = True
             except (OSError, ValueError, tarfile.TarError, EOFError):
                 alerts.append(dict(code="MIRROR_REPAIR_PENDING", slug=slug))
                 repairs_pending = True
@@ -292,9 +305,14 @@ def replay(root, wal, writer, alerts, batch=None):
                 record = new["bots"][slug]
                 fs.require(compute_plan_sha256(record) == compute_plan_sha256(entry["record"]),
                            "WAL_MISMATCH")
+                fs.check_mirror_conflicts(root / "latest" / slug, record["bundle"]["files"])
                 if published or batch is None:
                     for retained in record["snapshots"]:
                         verified(root, retained)
+            except fs.MirrorConflict as error:
+                alerts.append(dict(code=str(error), slug=slug))
+                repairs_pending = True
+                continue
             except (KeyError, OSError, ValueError):
                 alerts.append(dict(code="RETAINED_ARCHIVE_UNVERIFIED", slug=slug))
                 repairs_pending = True

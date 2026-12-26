@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import time
@@ -102,23 +103,36 @@ def supervise(args, argv):
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     child = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).absolute()), *argv,
                               "--internal-precheck-worker", "--run-id", run_id], creationflags=flags,
-                             stdout=subprocess.DEVNULL)
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     timed_out = False
     try:
-        child.wait(timeout=max(0, start + WORK_SECONDS - time.monotonic()))
+        output, _ = child.communicate(timeout=max(0, start + WORK_SECONDS - time.monotonic()))
     except subprocess.TimeoutExpired:
         timed_out = True
         try:
             child.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
-            child.wait(timeout=SELF_CLEANUP)
+            output, _ = child.communicate(timeout=SELF_CLEANUP)
         except (OSError, subprocess.TimeoutExpired):
             child.kill()
-            child.wait(timeout=2)
+            output, _ = child.communicate(timeout=2)
     from _obb import config
     import restore_bot as fs
     ctx = config.context(args)
-    receipt = fs.read_strict_json(ctx.state_dir / "precheck-runs" / (run_id + ".json"),
-                                  require_single_link=True)
+    try:
+        receipt = fs.read_strict_json(ctx.state_dir / "precheck-runs" / (run_id + ".json"),
+                                      require_single_link=True)
+    except FileNotFoundError:
+        code = "PRECHECK_TIMEOUT" if timed_out else "PRECHECK_FAILED"
+        if not timed_out and child.returncode:
+            try:
+                result = fs.loads_strict_json(output.decode("utf-8"))
+                error = result.get("error") if isinstance(result, dict) else None
+                if isinstance(error, str) and re.fullmatch("[A-Z][A-Z0-9_]+", error):
+                    code = error
+            except ValueError:
+                pass
+        args.precheck_error = code
+        return 1
     state = fs.canonical_no_link_path(receipt["last_run_path"]).parent
     fs.require(state.parent == ctx.state_dir / "roots" and receipt["run_id"] == run_id
                and receipt["last_run_path"] == str(state / "last-run.json"), "INVALID_RUN_PATH")
@@ -143,7 +157,10 @@ def main(argv):
             if args.run_id:
                 return 1
             result = supervise(args, argv)
-            print(json.dumps(dict(verified=result == 42)))
+            summary = dict(verified=result == 42)
+            if hasattr(args, "precheck_error"):
+                summary["error"] = args.precheck_error
+            print(json.dumps(summary))
             return result
         if uuid.UUID(args.run_id).hex != args.run_id:
             return 1
@@ -160,7 +177,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
     except Exception as error:
-        message = str(error)
+        message = "RUN_LOCK_BUSY" if isinstance(error, BlockingIOError) else str(error)
         if not message.replace("_", "").isupper() or not message.replace("_", "").isalnum():
             message = type(error).__name__
         print(json.dumps(dict(error=message)))

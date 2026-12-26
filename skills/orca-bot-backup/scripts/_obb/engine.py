@@ -27,7 +27,7 @@ def gate(args, plan):
 
 
 def inventory():
-    agents = run(["agent", "list"])
+    agents = run(["agent", "installed"])
     work = run(["worktree", "list"])
     fs.require(not any(row.get("truncated") or row.get("limited") for row in (agents, work)),
                "INCOMPLETE_INVENTORY")
@@ -139,10 +139,7 @@ def setup(ctx, args):
                 if decoded and decoded["script_path"] == str(config.SCRIPT):
                     row = item["automation"]
                     fs.require(row["enabled"] is False, "STOP_OLD_SCHEDULE_FIRST")
-                    runs = run(["automations", "runs", row["id"], "--limit", "20"])
-                    fs.require(not runs.get("nextCursor") and not any(
-                        entry.get("status") in ACTIVE_RUN_STATES for entry in runs["runs"]),
-                        "OLD_ROOT_BUSY")
+                    require_idle(row["id"])
         fs.require(digest(config.views(ctx, patch)) == digest(views), "PLAN_CHANGED")
         current_state, current_table = storage.inspect(root, config.writer(ctx))
         fs.require(current_state == state and current_table["writer_identity"] == table["writer_identity"],
@@ -171,13 +168,30 @@ def schedule_target(ctx, args):
     else:
         providers, workspaces = inventory()
         fs.require(providers.count(args.provider) == 1, "PROVIDER_UNAVAILABLE")
-        matches = [row for row in workspaces if row.get("hostId") == (args.host or "local")
-                   and all(not value or value.removeprefix("id:") == row.get(key) for key, value in
-                           (("id", args.workspace), ("projectId", args.project), ("repoId", args.repo)))]
-        fs.require(len(matches) == 1, "AMBIGUOUS_TARGET")
-        fields = {key: matches[0][key] for key in ("projectId", "executionTargetId", "executionTargetType")
-                  if key in matches[0]}
-        fs.require(fields.get("projectId") and fields.get("executionTargetId"), "UNVERIFIED_TARGET")
+        if args.project and not args.host:
+            hosts = {row.get("hostId") for row in workspaces
+                     if row.get("projectId") == args.project.removeprefix("id:")}
+            fs.require(len(hosts) <= 1, "AMBIGUOUS_TARGET")
+        matches = []
+        for row in workspaces:
+            identity = row.get("identity")
+            alias = identity.get("key") if isinstance(identity, dict) else identity
+            if (row.get("hostId") != (args.host or "local") or not row.get("id")
+                    or args.workspace and args.workspace.removeprefix("id:") not in (row["id"], alias)
+                    or args.repo and args.repo.removeprefix("id:") != row.get("repoId")
+                    or args.project and args.project.removeprefix("id:") != row.get("projectId")):
+                continue
+            matches.append(row)
+        if args.workspace:
+            fs.require(len(matches) == 1, "AMBIGUOUS_TARGET")
+            target["workspace"] = "id:" + matches[0]["id"]
+        else:
+            setups = {(row.get("projectId"), row.get("projectHostSetupId"), row.get("repoId"))
+                      for row in matches}
+            fs.require(len(setups) == 1, "AMBIGUOUS_TARGET")
+            project, setup, repo = setups.pop()
+            fs.require(project and setup and repo, "UNVERIFIED_TARGET")
+            fields = dict(projectId=project, executionTargetId=setup)
     _, expected = rt._target(ctx.install_mode, **target, target_fields=fields)
     return target, fields, expected
 
@@ -269,7 +283,7 @@ def schedule(ctx, args, root, settings):
                    "SCHEDULE_RECONCILIATION_REQUIRED")
     options = dict(command=command, name=name, prompt="Review the Orca Bot Backup status and report alerts.",
                    rrule=args.rrule or f"FREQ=DAILY;BYHOUR={hour};BYMINUTE=0",
-                   timezone=args.timezone or time.tzname[0], enable_after_verify=args.enable_after_verify,
+                   timezone=args.timezone or common.default_iana_timezone(), enable_after_verify=args.enable_after_verify,
                    target_fields=fields, **target)
     if row:
         checks = dict(precheck=dict(command=command, timeoutSeconds=spec.precheck_timeout),
@@ -366,6 +380,8 @@ def collect_host(host, bots, settings, table, root, write, tracker):
         for bot in bots:
             slug = bot["slug"]
             try:
+                previous = table["bots"].get(slug, {}).get("bundle", {})
+                fs.check_mirror_conflicts(root / "latest" / slug, previous.get("files", {}))
                 schedules = automations.get(bot["id"], [])
                 options = dict(bot_id=bot["id"], name=bot["name"], schedules=schedules,
                                allowlist=settings["binaryAllowlist"], write=write)
@@ -378,13 +394,12 @@ def collect_host(host, bots, settings, table, root, write, tracker):
                     manifest = reply["files"]
                     schedules = reply["schedules"]
                 fs.plan_restore_paths(manifest)
-                tools = run(["bot", "tools", bot["name"]], environment=key)
+                tools = run(["bot", "tools", "--bot", bot["name"]], environment=key)
                 schedules = sorted(schedules, key=digest)
                 probe.scan_bytes("tools.json", json.dumps([tools, schedules], ensure_ascii=False).encode())
                 bundle = dict(schemaVersion=2, bot_id=bot["id"], host_id=key,
                               files=manifest, tools=tools, automations=schedules)
                 fs.validate_bundle(bundle)
-                previous = table["bots"].get(slug, {}).get("bundle", {})
                 files = {}
                 for name, meta in manifest.items():
                     cached = root / "latest" / slug / name
@@ -481,19 +496,63 @@ def host_plan(args, settings, table, alerts):
     return selected, claims, coverage, work
 
 
+def runs_page(identifier, cursor, error):
+    argv = ["automations", "runs", "--id", identifier, "--limit", "20"]
+    if cursor:
+        argv.extend(["--cursor", cursor])
+    page = run(argv)
+    rows = page.get("runs")
+    token = page.get("nextCursor")
+    fs.require(isinstance(rows, list) and len(rows) <= 20 and not page.get("truncated")
+               and all(isinstance(row, dict) and row.get("automationId", identifier) == identifier
+                       for row in rows)
+               and (token is None or isinstance(token, str) and token.strip()), error)
+    return rows, token
+
+
+def require_idle(identifier):
+    cursor = None
+    seen = set()
+    settled = ("completed", "skipped_precheck", "failed", "error", "timeout", "cancelled", "canceled")
+    for _ in range(100):
+        rows, cursor = runs_page(identifier, cursor, "OLD_ROOT_BUSY")
+        fs.require(all(row.get("status") in settled for row in rows), "OLD_ROOT_BUSY")
+        if not cursor:
+            return
+        fs.require(cursor not in seen, "OLD_ROOT_BUSY")
+        seen.add(cursor)
+    raise ValueError("OLD_ROOT_BUSY")
+
+
+def verified_run(row, receipts):
+    # The wrapper maps verified suppression to exit 1 and wakes the agent on 0.
+    result = row.get("precheckResult")
+    if (not isinstance(result, dict) or type(result.get("exitCode")) is not int
+            or result.get("timedOut") is not False or result.get("error")):
+        return False
+    # Orca records milliseconds, while the local ledger stores seconds.
+    started, ended = result.get("startedAt"), result.get("completedAt")
+    if type(started) not in (int, float) or type(ended) not in (int, float):
+        return False
+    matching = [receipt for receipt in receipts if started <= receipt["finished_at"] * 1000 <= ended]
+    if len(matching) != 1:
+        return False
+    if matching[0]["ok"] is True:
+        return row.get("status") == "skipped_precheck" and result["exitCode"] == 1
+    # An already reported failure must not trigger another wake indefinitely.
+    return (matching[0]["ok"] is False and row.get("status") == "completed"
+            and result["exitCode"] == 0)
+
+
 def reconcile(identifier, ledger, alerts):
-    cursors = ledger["reconcile_cursors"]
     receipts = ledger["recent_receipts"].get(identifier, [])
+    cursors = ledger["reconcile_cursors"]
     cursor = cursors.get(identifier)
     token = newest = None
     count = 0
     for _ in range(10):
-        argv = ["automations", "runs", identifier, "--limit", "20"]
-        if token:
-            argv.extend(["--cursor", token])
-        page = run(argv)
-        fs.require(not page.get("truncated") and len(page["runs"]) <= 20, "INCOMPLETE_RUNS")
-        for row in page["runs"]:
+        rows, token = runs_page(identifier, token, "INCOMPLETE_RUNS")
+        for row in rows:
             count += 1
             if row["id"] == cursor:
                 if newest:
@@ -505,11 +564,8 @@ def reconcile(identifier, ledger, alerts):
                 newest = None
                 continue
             newest = newest or row["id"]
-            if row.get("status") in ("failed", "error", "timeout") or (
-                    row.get("precheckRunId") and not any(
-                        receipt["run_id"] == row["precheckRunId"] and receipt["ok"] for receipt in receipts)):
+            if not verified_run(row, receipts):
                 alerts.append(dict(code="UNVERIFIED_SCHEDULED_RUN", automation_id=identifier))
-        token = page.get("nextCursor")
         if not token or count >= 200:
             break
     if cursor or token:
