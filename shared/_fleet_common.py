@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -26,34 +27,40 @@ class RuntimeContext:
     bot_home: object
 
 
+def _under(path, root, fs):
+    depth = len(root.parts)
+    return len(path.parts) >= depth and all(
+        fs.lexical_path_key(a) == fs.lexical_path_key(b)
+        for a, b in zip(path.parts[:depth], root.parts))
+
+
 def validate_external_paths(config_dir, state_dir, *, fs, install_root=None, bot_home=None,
                             home=None, backup_root=None):
     bots = Path(home or Path.home()) / ".orca/bots"
     forbidden = [bots.parent.parent / ".agents/skills"]
-    if install_root:
-        forbidden.append(install_root)
+    roots = (config_dir, state_dir, install_root, backup_root)
+    for first, second in combinations((root for root in roots if root is not None), 2):
+        if fs.paths_overlap(first, second):
+            raise ValueError("Configuration, state, installation and backup must be disjoint")
     if bot_home:
         forbidden.append(Path(bot_home) / "skills")
-    for path in (config_dir, state_dir):
+    for is_state, path in ((False, config_dir), (True, state_dir)):
         path = fs.canonical_no_link_path(path)
         if any(fs.paths_overlap(path, root) for root in forbidden):
             raise ValueError("Configuration overlaps a skill directory")
-        if fs.paths_overlap(path, bots) and not path.is_relative_to(bots):
+        if fs.paths_overlap(path, bots) and not _under(path, bots, fs):
             raise ValueError("Ambiguous bot directory")
-        if path == bots:
+        if fs.lexical_path_key(path) == fs.lexical_path_key(bots):
             raise ValueError("Reserved bot directory")
         for parent in (path, *path.parents):
             if os.path.lexists(parent / "SKILL.md"):
                 raise ValueError("Path inside skill package")
-            if parent.parent == bots or (bot_home and parent == Path(bot_home)):
+            if (fs.lexical_path_key(parent.parent) == fs.lexical_path_key(bots)
+                    or (bot_home and fs.lexical_path_key(parent) == fs.lexical_path_key(bot_home))):
                 roots = ("SOUL.md", "MEMORY.md", "memory", "skills", "config")
-                for name in roots if path == Path(state_dir) else ("skills",):
+                for name in roots if is_state else ("skills",):
                     if fs.paths_overlap(path, parent / name):
                         raise ValueError("Reserved bot path")
-        if backup_root and fs.paths_overlap(path, backup_root):
-            raise ValueError("Path overlaps backup root")
-    if fs.paths_overlap(config_dir, state_dir):
-        raise ValueError("Configuration and state overlap")
 
 
 def resolve_runtime_context(pkg_name, script_file, *, fs, config_dir=None, state_dir=None,
@@ -75,7 +82,7 @@ def resolve_runtime_context(pkg_name, script_file, *, fs, config_dir=None, state
         if ".." in script.parts:
             raise FleetIdentityError("INVALID_SCRIPT_PATH")
         prefix = Path(*script.parts[:len(bots.parts)])
-        if prefix == bots or (sys.platform == "darwin" and str(prefix).casefold() == str(bots).casefold()):
+        if _under(script, bots, fs):
             try:
                 bot = prefix / script.parts[len(prefix.parts)]
                 identity = fs.read_strict_json(bot / "bot.json", require_single_link=True)["id"]
@@ -114,7 +121,16 @@ def _leaves(obj, prefix=()):
 
 
 def _shadowed(changes, overrides):
-    masks = list(_leaves(overrides))
+    masks = []
+    for path in _leaves(overrides):
+        value = overrides
+        current = changes
+        for key in path:
+            value = value[key]
+            if isinstance(current, dict):
+                current = current.get(key)
+        if value != {} or not isinstance(current, dict):
+            masks.append(path)
     return sorted(".".join(p) for p in _leaves(changes)
                   if any(p[:len(m)] == m or m[:len(p)] == p for m in masks))
 
@@ -208,17 +224,34 @@ def validate_survey_projection(obj):
               "displayName", "projectId", "repoId", "needs_verification"}
     if not isinstance(obj, dict) or obj.keys() - keys:
         raise ValueError("Unexpected survey field")
-    def check(value):
-        if isinstance(value, dict):
-            if value.keys() - fields:
-                raise ValueError("Unexpected nested survey field")
-            for child in value.values():
-                check(child)
+    def check_record(row):
+        if not isinstance(row, dict) or row.keys() - fields:
+            raise ValueError("Unexpected survey record")
+        if any(isinstance(v, (list, dict)) for v in row.values()):
+            raise ValueError("Nested survey record")
+        if "kind" in row and row["kind"] not in ("local", "environment"):
+            raise ValueError("Unsupported host kind")
+
+    for key, value in obj.items():
+        if key in ("hosts", "selected_hosts", "unreachable_hosts"):
+            if not isinstance(value, list):
+                raise ValueError("Expected host list")
+            for row in value:
+                if isinstance(row, dict):
+                    check_record(row)
+                    if row.get("kind") not in ("local", "environment"):
+                        raise ValueError("Missing host kind")
+                    row = row.get("id")
+                elif key == "hosts":
+                    raise ValueError("Expected host record")
+                if not isinstance(row, str) or not row.strip() or any(c in row for c in '{}[]"\r\n'):
+                    raise ValueError("Invalid host id")
+        elif isinstance(value, dict):
+            check_record(value)
         elif isinstance(value, list):
-            for child in value:
-                check(child)
-    for value in obj.values():
-        check(value)
+            for item in value:
+                if not isinstance(item, str):
+                    check_record(item)
     canonical_json_bytes(obj)
     return obj
 

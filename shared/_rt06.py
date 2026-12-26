@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import subprocess
+import zlib
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,8 @@ class PackageScheduleSpec:
         if (self.package == "ops") != (self.supervisor_cleanup_sec == 0):
             raise ValueError("Invalid supervisor cleanup budget")
         parts = (self.work_soft_limit, self.self_cleanup, self.supervisor_cleanup_sec, self.margin)
+        if any(type(value) is not int for value in (self.outer_hard_limit, self.precheck_timeout)):
+            raise ValueError("Hard limits must be integer seconds")
         if min(parts) < 0 or not sum(parts) < self.outer_hard_limit < self.precheck_timeout:
             raise ValueError("Invalid precheck time budget")
 
@@ -50,35 +53,82 @@ def compute_scope_sha(*, canonical_python, canonical_script, config_dir, state_d
 _PS = "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
 
 
+# Both shells use the selected Python to supervise the precheck. On Windows
+# the gate cannot launch the script until it belongs to the private job.
+_SUPERVISOR = r"""
+import base64, json, os, signal, subprocess, sys, time
+started = time.monotonic()
+plan = json.loads(base64.b64decode(sys.argv[1]))
+deadline = started + plan["outer_hard_limit"]
+args = [plan["python_exe"], "-B", plan["script_path"], *plan["subcmd"].split(),
+        "--binding-id", plan["binding_id"], "--expect-scope-sha", plan["scope_sha"],
+        "--expected-mode", plan["expected_mode"], *plan["extra_flags"]]
+windows = os.name == "nt"
+if windows:
+    import ctypes
+    kernel = ctypes.windll.kernel32
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+    if not job:
+        raise ctypes.WinError()
+    gate = ("import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]) "
+            "if sys.stdin.buffer.read(1)==b'1' else 1)")
+    child = subprocess.Popen([sys.executable, "-I", "-B", "-S", "-c", gate, *args],
+                             stdin=subprocess.PIPE)
+else:
+    child = subprocess.Popen(args, start_new_session=True)
+try:
+    if windows:
+        if not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(int(child._handle))):
+            raise ctypes.WinError()
+        child.stdin.write(b"1")
+        child.stdin.close()
+    rc = child.wait(timeout=max(0, deadline - time.monotonic()))
+    if rc == 42 and time.monotonic() <= deadline:
+        sys.exit(42)
+except subprocess.TimeoutExpired:
+    pass
+finally:
+    try:
+        if windows:
+            kernel.TerminateJobObject(job, 1)
+            kernel.CloseHandle(job)
+        elif child.returncode is None:
+            os.killpg(child.pid, signal.SIGKILL)
+    finally:
+        if child.returncode is None:
+            child.kill()
+            child.wait(timeout=0.5)
+"""
+
+
 def build_rt06_wrapper(*, python_exe, script_path, subcmd, binding_id, scope_sha,
-                       expected_mode, extra_flags=(), shell=None):
+                       expected_mode, outer_hard_limit, extra_flags=(), shell=None):
     shell = shell or ("powershell" if os.name == "nt" else "sh")
     values = [str(python_exe), str(script_path), binding_id, scope_sha, expected_mode, *extra_flags]
     if (subcmd not in ("patrol --precheck", "precheck") or expected_mode not in ("bot", "global")
+            or type(outer_hard_limit) is not int or outer_hard_limit <= 0
             or not re.fullmatch(r"[a-f0-9]{64}", scope_sha) or not binding_id
             or any("\0" in v or v.startswith("--claim-") for v in values)
             or any(v.split("=")[0] in ("--binding-id", "--expect-scope-sha", "--expected-mode")
                    for v in extra_flags)):
         raise ValueError("Unsafe schedule binding")
-    flags = "--binding-id {} --expect-scope-sha {} --expected-mode {}"
+    plan = dict(python_exe=str(python_exe), script_path=str(script_path), subcmd=subcmd,
+                binding_id=binding_id, scope_sha=scope_sha, expected_mode=expected_mode,
+                outer_hard_limit=outer_hard_limit, extra_flags=list(extra_flags))
+    payload = base64.b64encode(json.dumps(plan, ensure_ascii=False).encode()).decode()
     if shell == "sh":
-        args = flags.format('"$3"', '"$4"', '"$5"')
-        body = f'"$1" -B "$2" {subcmd} {args}; rc=$?; [ "$rc" -eq 42 ] && exit 1 || exit 0'
-        if extra_flags:
-            body = 'py=$1; script=$2; id=$3; sha=$4; mode=$5; shift 5; ' + (
-                f'"$py" -B "$script" {subcmd} ' + flags.format('"$id"', '"$sha"', '"$mode"')
-                + ' "$@"; rc=$?; [ "$rc" -eq 42 ] && exit 1 || exit 0')
-        return shlex.join(["sh", "-c", body, "_", *values])
+        body = '"$1" -I -B -S -c "$2" "$3"; rc=$?; [ "$rc" -eq 42 ] && exit 1 || exit 0'
+        return shlex.join(["sh", "-c", body, "_", str(python_exe), _SUPERVISOR, payload])
     if shell != "powershell":
         raise ValueError("Unknown shell")
-    encoded = [base64.b64encode(v.encode()).decode() for v in values]
-    names = ["py", "script", "id", "sha", "mode"] + [f"f{i}" for i in range(len(extra_flags))]
-    assignments = "".join(f"${k}=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{v}'));"
-                          for k, v in zip(names, encoded))
-    args = flags.format("$id", "$sha", "$mode") + "".join(" $" + k for k in names[5:])
-    command = ("$global:LASTEXITCODE = $null; try { " + assignments +
-               f"& $py -B $script {subcmd} {args}; $rc = $LASTEXITCODE" +
-               " } catch { $rc = 1 }; if ($rc -eq 42) { exit 1 }; exit 0")
+    executable = base64.b64encode(str(python_exe).encode()).decode()
+    # Avoid PowerShell's native argument quoting of embedded double quotes.
+    source = base64.b64encode(zlib.compress(_SUPERVISOR.encode())).decode()
+    command = ("$global:LASTEXITCODE = $null; try { "
+               f"$py=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{executable}')); "
+               f"$plan='{payload}'; & $py -I -B -S -c \"import base64,zlib;exec(zlib.decompress(base64.b64decode('{source}')))\" "
+               "$plan; $rc = $LASTEXITCODE } catch { $rc = 1 }; if ($rc -eq 42) { exit 1 }; exit 0")
     return _PS + base64.b64encode(command.encode("utf-16le")).decode()
 
 
@@ -86,20 +136,25 @@ def decode_rt06_wrapper(command_str):
     if command_str.startswith(_PS):
         shell = "powershell"
         body = base64.b64decode(command_str[len(_PS):], validate=True).decode("utf-16le")
-        values = [base64.b64decode(value, validate=True).decode()
-                  for value in re.findall(r"FromBase64String\('([^']*)'\)", body)]
+        match = re.search(r"\$plan='([^']+)'", body)
+        if not match:
+            raise ValueError("Missing execution plan")
+        payload = match[1]
     else:
         shell = "sh"
         tokens = shlex.split(command_str)
-        if len(tokens) < 9:
+        if len(tokens) != 7:
             raise ValueError("Incomplete precheck")
-        body, values = tokens[2], tokens[4:]
-    subcmd = "patrol --precheck" if "patrol --precheck" in body else "precheck"
-    python, script, binding, scope, mode, *extra = values
-    fields = dict(shell=shell, python_exe=python, script_path=script, subcmd=subcmd,
-                  binding_id=binding, scope_sha=scope, expected_mode=mode, extra_flags=extra)
-    if build_rt06_wrapper(**fields) != command_str:
-        raise ValueError("Unrecognized or modified precheck")
+        payload = tokens[-1]
+    fields = json.loads(base64.b64decode(payload, validate=True))
+    if not isinstance(fields, dict) or "shell" in fields:
+        raise ValueError("Invalid execution plan")
+    fields["shell"] = shell
+    try:
+        if build_rt06_wrapper(**fields) != command_str:
+            raise ValueError("Unrecognized or modified precheck")
+    except TypeError as exc:
+        raise ValueError("Invalid execution plan") from exc
     return fields
 
 
@@ -154,9 +209,14 @@ def create_and_verify_schedule(run, *, spec, command, name, prompt, rrule, timez
                                bot=None, bot_id=None, provider=None, workspace=None,
                                repo=None, project=None, host=None, target_fields=None,
                                enable_after_verify=False):
-    """run is run_orca_routed. Call after verifying the approved inventory and plan."""
+    """Pass run_orca_routed after verifying the approved inventory and plan.
+
+    Include resolved project and execution IDs in target_fields when known.
+    Pin all other target fields from the disabled read before any edit.
+    """
     decoded = decode_rt06_wrapper(command)
-    if decoded["subcmd"] != spec.subcmd or type(enable_after_verify) is not bool:
+    if (decoded["subcmd"] != spec.subcmd or type(enable_after_verify) is not bool
+            or decoded["outer_hard_limit"] != spec.outer_hard_limit):
         raise ValueError("Invalid schedule plan")
     options, target = _target(decoded["expected_mode"], bot, bot_id, provider, workspace,
                               repo, project, host, target_fields)
@@ -165,14 +225,25 @@ def create_and_verify_schedule(run, *, spec, command, name, prompt, rrule, timez
     errors = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
     identifier = None
 
-    def verified(enabled):
-        row = _cli(run, "show", identifier)["automation"]
-        if row["id"] != identifier or row["enabled"] is not enabled:
+    def read():
+        result = _cli(run, "show", identifier)
+        return result.get("automation") if isinstance(result, dict) else None
+
+    def same_source(row):
+        if not isinstance(row, dict) or row.get("id") != identifier:
             return False
-        if provider and row.get("bot"):
+        precheck = row.get("precheck")
+        if not isinstance(precheck, dict) or precheck.get("command") != command:
             return False
-        return (all(row.get(k) == v for k, v in expected.items())
-                and decode_rt06_wrapper(row["precheck"]["command"]) == decoded)
+        return all(row.get(key) == value for key, value in ownership.items())
+
+    def verified(row, enabled):
+        return (same_source(row) and row.get("enabled") is enabled
+                and all(row.get(k) == v for k, v in expected.items()))
+
+    ownership = dict(target)
+    if provider:
+        ownership["bot"] = None
 
     def receipt(status):
         return dict(id=identifier, status=status)
@@ -182,24 +253,41 @@ def create_and_verify_schedule(run, *, spec, command, name, prompt, rrule, timez
                       "--trigger", rrule, "--timezone", timezone, "--precheck", command,
                       "--precheck-timeout", str(spec.precheck_timeout), *options)
         identifier = result["automation"]["id"]
-        if not isinstance(identifier, str) or not identifier or not verified(False):
+        if not isinstance(identifier, str) or not identifier:
             return receipt("outcome_unknown")
+        original = read()
+        if not verified(original, False):
+            return receipt("outcome_unknown")
+        for key in ("projectId", "executionTargetType", "executionTargetId",
+                    "workspaceId", "workspaceMode", "agentId", "bot"):
+            ownership[key] = original.get(key)
         if enable_after_verify is not True:
             return receipt("disabled_verified")
     except errors:
         return receipt("outcome_unknown")
     try:
         _cli(run, "edit", identifier, "--enabled")
-        if verified(True):
-            return receipt("enabled_verified")
     except errors:
+        # An edit may have taken effect even when its receipt was lost.
         pass
+    for attempt in range(2):
+        try:
+            current = read()
+        except errors:
+            # Only two unreadable responses allow the approved blind fallback.
+            continue
+        if not same_source(current):
+            return receipt("outcome_unknown")
+        if attempt == 0 and verified(current, True):
+            return receipt("enabled_verified")
+        break
     try:
         _cli(run, "edit", identifier, "--disabled")
     except errors:
         pass
     try:
-        if verified(False):
+        final = read()
+        if same_source(final) and final.get("enabled") is False:
             return receipt("disabled_reverted")
     except errors:
         pass

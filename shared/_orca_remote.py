@@ -154,6 +154,8 @@ def strip_ansi_conpty(text):
 def read_terminal_strict(environment, handle, cursor, *, timeout=30.0, until=None,
                          max_chars=1024 * 1024):
     """Return (text, next cursor). A limited slice must lead to another cursor."""
+    if type(cursor) is not int or cursor < 0:
+        raise ValueError("Invalid starting cursor")
     deadline = time.monotonic() + timeout
     text = ""
     while time.monotonic() < deadline:
@@ -166,9 +168,9 @@ def read_terminal_strict(environment, handle, cursor, *, timeout=30.0, until=Non
             raise RuntimeError("Terminal history unavailable")
         next_cursor = term["nextCursor"]
         latest = term.get("latestCursor", next_cursor)
-        if not isinstance(latest, int) or not isinstance(term.get("tail"), list):
+        if type(latest) is not int or not isinstance(term.get("tail"), list):
             raise RuntimeError("Malformed terminal response")
-        if (not isinstance(next_cursor, int) or not cursor <= next_cursor <= latest
+        if (type(next_cursor) is not int or not cursor <= next_cursor <= latest
                 or (term.get("limited") and next_cursor >= latest)
                 or (cursor == next_cursor and (term["tail"] or latest > cursor))):
             raise RuntimeError("Non-progressing cursor")

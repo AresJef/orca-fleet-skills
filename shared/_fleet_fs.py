@@ -49,7 +49,12 @@ def canonical_no_link_path(path):
 
 
 def canonical_lock_key_path(path):
-    value = str(canonical_no_link_path(path))
+    return lexical_path_key(canonical_no_link_path(path))
+
+
+def lexical_path_key(path):
+    """Compare spelling without resolving links or accessing virtual members."""
+    value = str(path)
     if sys.platform == "darwin":
         return unicodedata.normalize("NFD", value).casefold()
     return value.casefold() if os.name == "nt" else value
