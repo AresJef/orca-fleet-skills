@@ -1,0 +1,6 @@
+interface:
+  display_name: "Orca Bot 规则与私包治理"
+  short_description: "手动校验、同步 Bot 规则与私包，支持孵化、回滚和清理。"
+  default_prompt: "使用 $orca-bot-governance，请先只读核对 Bot 规则与私包，列出目标和差异。配置与变更须另批，不挂定时。"
+policy:
+  allow_implicit_invocation: false
