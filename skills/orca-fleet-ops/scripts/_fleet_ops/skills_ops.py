@@ -189,6 +189,8 @@ def migrate(plan, base, config, stage, answers):
         for name, links in current["selected"].items():
             if not any(r["name"] == name and r["tool"] == "agents" and r["valid"] for r in rows):
                 raise ValueError("Missing migration target")
+            if any(not link_matches(root(tool) / name, root() / name) for tool in links):
+                raise ValueError("Migration link changed: " + name)
             source = answers.get("registrations", {}).get(name, {"source": "local_only"})
             registered[name] = dict(source, name=name, links=links)
         current = dict(current, stage=2)
@@ -360,6 +362,7 @@ def apply_skills(plan, config):
     registered = {item["name"]: item for item in config["skills"] if item["source"] != "ignored"}
     external = [name for name, item in registered.items() if item["source"] == "external_command"]
     bundled = [name for name, item in registered.items() if item["source"] == "orca_bundled"]
+    plan.tree_hash = tree_hash
     plan.details["expected_trees"] = {}
     if external:
         cmd = config.get("external_command", {})
@@ -421,12 +424,34 @@ def apply_skills(plan, config):
                 if config["aiCliStates"].get(tool, "active") == "active" and shutil.which(tool):
                     run_local([tool, "--version"], root(), {})
 
-    plan.verify = verify
+    if plan.batch:
+        mutable = set(external + bundled)
+
+        def protected():
+            snapshots = {}
+            for child in root().iterdir():
+                if child.name not in mutable:
+                    snapshots[child.name] = tx.image(child)
+                    continue
+                fs.validate_no_link_ancestors(child)
+                for folder, dirs, _ in os.walk(child, onerror=fail):
+                    for name in set(dirs) & {".git", ".venv", "__pycache__"}:
+                        path = Path(folder) / name
+                        snapshots[path.relative_to(root()).as_posix()] = tx.image(path)
+                        dirs.remove(name)
+            return snapshots
+
+        plan.protected = protected
+    if not plan.changes:
+        verify()
+    else:
+        plan.verify = verify
     keys = [row["name"] for row in config["plugins"] if row.get("update") is True]
-    if keys:
+    if config["plugins"]:
         current = plugins()
-        if set(keys) - {item["key"] for item in current}:
+        if {r["name"] for r in config["plugins"]} - {item["key"] for item in current}:
             raise ValueError("Uninstalled plugin")
+    if keys:
         plan.details.update(plugin_keys=keys, plugin_recovery="Native plugins cannot be rolled back",
                             installed_plugins_sha256=tx.digest(current))
         plan.after = lambda: update_plugins(keys, bool(plan.changes))

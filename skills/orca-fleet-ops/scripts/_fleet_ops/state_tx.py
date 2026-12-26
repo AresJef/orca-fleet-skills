@@ -1,4 +1,5 @@
 """External state, approvals, and write-ahead records for reversible changes."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ digest = common.compute_plan_sha256
 MODULES = {"skills", "ai_cli", "safety_baseline", "orca_settings"}
 FIELDS = {"schemaVersion", "hosts", "modules", "migration", "skills", "plugins",
           "aiCliStates", "safetyBaseline", "orcaSettings", "baselineValues", "examples"}
-DECISIONS = {"pending", "verified_committed", "rolled_back", "recovery_required"}
+DECISIONS = {"pending", "committed", "aborted"}
 
 
 class RecoveryRequired(RuntimeError):
@@ -99,11 +100,36 @@ def validate(config, partial=False):
             if key == "skills" and row.get("source") not in (
                     "local_only", "ignored", "github_release", "zip", "orca_bundled", "external_command"):
                 raise ValueError("Unknown skill source")
+            if key == "plugins":
+                if type(row.get("update", False)) is not bool:
+                    raise ValueError("Invalid plugin update flag")
+                continue
+            links = row.get("links", [])
+            if (not isinstance(links, list) or len(set(links)) != len(links)
+                    or set(links) - {"codex", "claude", "gemini"}):
+                raise ValueError("Invalid skill links")
+            if row["source"] == "zip":
+                public_path(row["archive"])
+                check_hash(row["sha256"])
+            if row["source"] == "github_release":
+                if not re.fullmatch(r"[\w.-]+/[\w.-]+", row.get("repo", "")):
+                    raise ValueError("Invalid GitHub repository")
+                if "tag" in row and not re.fullmatch(r"[\w.-]+", row["tag"]):
+                    raise ValueError("Invalid release tag")
+            if "subdir" in row:
+                fs.validate_portable_relpath(row["subdir"])
+            if "expected_tree_sha256" in row or row["source"] == "external_command":
+                check_hash(row["expected_tree_sha256"])
     migration = config.get("migration")
     if migration is not None and (not isinstance(migration, dict) or migration.get("stage") not in (1, 2)
             or not isinstance(migration.get("selected"), dict)
             or not re.fullmatch("[a-f0-9]{64}", migration.get("id", ""))):
         raise ValueError("Invalid migration")
+    if migration:
+        for name, tools in migration["selected"].items():
+            if (not re.fullmatch(r"[\w@][\w.@+-]*", name) or not isinstance(tools, list)
+                    or set(tools) - {"codex", "claude", "gemini"} or len(set(tools)) != len(tools)):
+                raise ValueError("Invalid migration targets")
     command = config.get("external_command", {})
     if command and (type(command.get("enabled")) is not bool
                     or command.keys() - {"enabled", "argv", "affected_skills"}):
@@ -115,6 +141,7 @@ def validate(config, partial=False):
         raise ValueError("Incomplete external command")
     for name, spec in config.get("localVenv", {}).items():
         if not isinstance(spec, dict) or any(not isinstance(spec.get(k), list) or not spec[k]
+                                              or not all(isinstance(a, str) and a for a in spec[k])
                                               for k in ("rebuild", "verify")):
             raise ValueError("Invalid environment contract: " + name)
     for values in config.get("baselineValues", {}).values():
@@ -128,6 +155,13 @@ def effective(base, overlay):
     validate(overlay, True)
     merged, _ = common.apply_config_patch(base, overlay, allowed_keys=overlay)
     validate({k: v for k, v in merged.items() if k in FIELDS})
+    command = merged.get("external_command", {})
+    if command.get("enabled"):
+        names = sorted(r["name"] for r in merged["skills"] if r["source"] == "external_command")
+        if names != sorted(command["affected_skills"]):
+            raise ValueError("External registration mismatch")
+    if merged.get("localVenv", {}).keys() - {r["name"] for r in merged["skills"]}:
+        raise ValueError("Unknown virtual environment target")
     return merged
 
 
@@ -135,6 +169,32 @@ def ledger(ctx, identifier):
     if not re.fullmatch("[a-f0-9]{32}", identifier):
         raise ValueError("Invalid transaction id")
     return ctx.state_dir / "transactions" / (identifier + ".json")
+
+
+def check_hash(value):
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+        raise ValueError("Invalid SHA-256")
+
+
+def check_image(value):
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        raise ValueError("Invalid transaction image")
+    if value.get("kind") == "link":
+        if not isinstance(value.get("target"), str) or not value["target"]:
+            raise ValueError("Invalid link image")
+        return
+    if (value.get("kind") not in ("tree", "file") or type(value.get("mode")) is not int
+            or not 0 <= value["mode"] <= 0o7777):
+        raise ValueError("Invalid image mode or kind")
+    check_hash(value["sha256"])
+
+
+def write_record(path, record):
+    record["post_sha256"] = digest(record["post"])
+    record["receipt_sha256"] = digest(record.get("receipt"))
+    save(path, record)
 
 
 def load_record(ctx, path):
@@ -150,9 +210,35 @@ def load_record(ctx, path):
     if (not isinstance(item.get("post"), dict) or (not changes and not external)
             or intent.get("state_dir") != str(ctx.state_dir)
             or intent.get("command") not in ("setup-apply", "skills-apply", "skills-migrate", "baseline-apply", "schedule-apply")
-            or (item["decision"] == "verified_committed" and set(item["post"]) != set(map(str, range(len(changes)))))):
+            or (item["decision"] == "committed" and set(item["post"]) != set(map(str, range(len(changes)))))):
         raise ValueError("Incomplete transaction: " + path.name)
-    for row in changes:
+    if (item.get("post_sha256") != digest(item["post"])
+            or item.get("receipt_sha256") != digest(item.get("receipt"))
+            or set(item["post"]) - set(map(str, range(len(changes))))
+            or type(item.get("created_at")) not in (float, int)
+            or external != (not changes) or type(item.get("expired", False)) is not bool
+            or (item.get("expired") and item["decision"] != "committed")):
+        raise ValueError("Damaged transaction evidence")
+    if not external and item["decision"] == "aborted" and item.get("rollback_result") != "verified":
+        raise ValueError("Missing verified rollback")
+    if external and item["decision"] != "pending":
+        if (not isinstance(item.get("receipt"), dict) or not item["receipt"].get("status")
+                or (item["decision"] == "committed" and item.get("partial"))):
+            raise ValueError("Missing external receipt")
+    for index, row in enumerate(changes):
+        check_image(row["before"])
+        post = item["post"].get(str(index))
+        check_image(post)
+        expected = row["expected"]
+        if "expected_tree_sha256" in expected:
+            check_hash(expected["expected_tree_sha256"])
+            kind = "tree"
+        else:
+            check_image(expected)
+            kind = expected["kind"]
+        if item["decision"] == "committed" and (not post or post["kind"] != kind
+                or (kind == "file" and post != expected)):
+            raise ValueError("Invalid committed image")
         validate_target(intent, public_path(row["path"]))
     return item
 
@@ -172,13 +258,41 @@ def validate_target(intent, path):
     raise ValueError("Transaction target outside managed scope")
 
 
-def configuration(ctx):
-    folder = fs.validate_no_link_ancestors(ctx.state_dir / "transactions")
-    if folder.exists():
-        for path in folder.iterdir():
-            item = load_record(ctx, path)
-            if item["decision"] in ("pending", "recovery_required"):
-                raise ValueError("Unresolved transaction pins config.prev.json: " + path.stem)
+def ownership_path(ctx):
+    key = digest(fs.canonical_lock_key_path(ctx.config_location))
+    return ctx.lock_root / ("ops_" + key + ".json")
+
+
+def register_root(ctx, identifier):
+    path = ownership_path(ctx)
+    roots = read(path, {})
+    roots.setdefault(str(ctx.state_dir), []).append(identifier)
+    save(path, roots)
+
+
+def configuration(ctx, schedule_pending=None):
+    roots = read(ownership_path(ctx), {})
+    if not isinstance(roots, dict) or any(not isinstance(ids, list) for ids in roots.values()):
+        raise ValueError("Invalid resource registry")
+    for root in set(roots) | {str(ctx.state_dir)}:
+        owner = replace(ctx, state_dir=public_path(root))
+        folder = fs.validate_no_link_ancestors(owner.state_dir / "transactions")
+        if not folder.exists():
+            if root in roots:
+                raise ValueError("Missing registered transaction directory")
+            continue
+        paths = set(folder.iterdir())
+        if any(ledger(owner, identifier) not in paths for identifier in roots.get(root, [])):
+            raise ValueError("Missing registered transaction")
+        for path in paths:
+            item = load_record(owner, path)
+            if item["decision"] != "pending":
+                continue
+            if (schedule_pending is not None and item.get("phase") == "external"
+                    and item["intent"]["command"] == "schedule-apply" and owner == ctx):
+                schedule_pending.append(item)
+                continue
+            raise ValueError("Unresolved transaction pins config.prev.json: " + str(path))
     prev = ctx.config_dir / "config.prev.json"
     if os.path.lexists(prev):
         validate(read(prev))
@@ -224,6 +338,8 @@ class Plan:
         self.changes = []
         self.actions = []
         self.batch = []
+        self.tree_hash = None
+        self.protected = None
         self.rebuilds = {}
         self.after = None
         self.verify = None
@@ -273,7 +389,7 @@ class Plan:
             old = path.read_bytes()
             if fs.sha256_bytes(old) != self.inputs["config.json"]["sha256"]:
                 raise ValueError("Configuration changed")
-            if fs.loads_strict_json(old.decode()) == value:
+            if digest(fs.loads_strict_json(old.decode())) == digest(value):
                 return
             self.file(path.with_name("config.prev.json"), old)
         self.file(path, encoded(value))
@@ -283,10 +399,16 @@ class Plan:
 
 
 def backup_path(ctx, tx_id, index, row):
-    path = Path(row["path"])
-    if row["before"] and row["before"]["kind"] == "file":
-        return ctx.state_dir / "backups" / tx_id / str(index)
-    return path.with_name(f".ofo-old-{tx_id}-{index}")
+    return ctx.state_dir / "backups" / tx_id / str(index)
+
+
+def move_private(source, target):
+    if os.path.lexists(target):
+        raise RecoveryRequired("Occupied recovery slot")
+    if source.parent.stat().st_dev == target.parent.stat().st_dev:
+        source.rename(target)
+    else:
+        shutil.move(str(source), str(target))
 
 
 def restore(ctx, record, check_only=False):
@@ -297,7 +419,7 @@ def restore(ctx, record, check_only=False):
         path = public_path(row["path"])
         before = row["before"]
         current = image(path)
-        if current == before and record["decision"] != "verified_committed":
+        if current == before and record["decision"] != "committed":
             continue
         if str(index) not in record["post"] or current != record["post"][str(index)]:
             raise RecoveryRequired("Post-image conflict: " + str(path))
@@ -312,14 +434,18 @@ def restore(ctx, record, check_only=False):
             fs.atomic_write_bytes(path, backup.read_bytes(), mode=before["mode"])
         else:
             if current:
-                displaced = path.with_name(f".ofo-reverted-{tx_id}-{index}")
+                displaced = fs.ensure_private_dir(backup.parent) / ("reverted-" + str(index))
                 if os.path.lexists(displaced):
                     raise RecoveryRequired("Recovery slot occupied")
-                path.rename(displaced)
+                move_private(path, displaced)
             if before:
-                backup.rename(path)
+                move_private(backup, path)
         if image(path) != before:
             raise RecoveryRequired("Restore verification failed")
+        if current and (not before or before["kind"] != "file"):
+            if image(displaced) != current:
+                raise RecoveryRequired("Displaced image changed")
+            remove_backup(displaced, current["kind"])
 
 
 def rollback_plan(ctx, identifier):
@@ -327,7 +453,7 @@ def rollback_plan(ctx, identifier):
     record = load_record(ctx, path)
     if record["intent"]["config_dir"] != str(ctx.config_dir):
         raise ValueError("Wrong configuration root for recovery")
-    if record.get("expired") or record["decision"] == "rolled_back" or not record["intent"]["changes"]:
+    if record.get("expired") or record["decision"] == "aborted" or not record["intent"]["changes"]:
         raise ValueError("No reversible transaction")
     try:
         restore(ctx, record, True)
@@ -338,16 +464,18 @@ def rollback_plan(ctx, identifier):
 
     def undo():
         record["decision"] = "pending"
-        save(path, record)
+        write_record(path, record)
         try:
             restore(ctx, record)
         except Exception:
-            record["decision"] = "recovery_required"
-            save(path, record)
+            record["decision"] = "pending"
+            record["recovery_reason"] = "Rollback interrupted"
+            write_record(path, record)
             raise
-        record["decision"] = "rolled_back"
-        save(path, record)
-        return 0, dict(status="rolled_back", tx_id=identifier, changed_any=True)
+        record["decision"] = "aborted"
+        record["rollback_result"] = "verified"
+        write_record(path, record)
+        return 0, dict(status="verified_committed", action_result="rolled_back", tx_id=identifier, changed_any=True)
 
     plan.after = undo
     return plan
@@ -360,9 +488,12 @@ def commit(plan):
     intent = plan.preview()
     record = dict(tx_id=tx_id, decision="pending", intent=intent, intent_sha256=digest(intent),
                   created_at=time.time(), post={})
+    record["has_venv"] = any(row["before"] and row["before"]["kind"] == "tree"
+                             and os.path.lexists(Path(row["path"]) / ".venv") for row in plan.changes)
     if os.path.lexists(path):
         raise ValueError("Transaction already exists")
-    save(path, record)
+    write_record(path, record)
+    register_root(ctx, tx_id)
     try:
         for i, (row, action) in enumerate(zip(plan.changes, plan.actions)):
             if plan.inputs.get("overrides.json") != file_snapshot(ctx.config_dir / "overrides.json"):
@@ -375,15 +506,15 @@ def commit(plan):
                 backup = backup_path(ctx, tx_id, i, row)
                 if os.path.lexists(backup):
                     raise RecoveryRequired("Backup already exists")
+                fs.ensure_private_dir(backup.parent)
                 if before["kind"] == "file":
-                    fs.ensure_private_dir(backup.parent)
                     fs.atomic_write_bytes(backup, target.read_bytes(), mode=before["mode"])
                 elif action is None:
                     shutil.copytree(target, backup, symlinks=True)
                 else:
-                    target.rename(backup)
+                    move_private(target, backup)
                     record["post"][str(i)] = None
-                    save(path, record)
+                    write_record(path, record)
                 if image(backup) != before:
                     raise RecoveryRequired("Backup changed")
             if action is None:
@@ -397,7 +528,7 @@ def commit(plan):
             if row["expected"].get("kind") == "file" and actual != row["expected"]:
                 raise RecoveryRequired("Unexpected file post-image")
             record["post"][str(i)] = actual
-            save(path, record)
+            write_record(path, record)
             if target in plan.rebuilds:
                 rebuild, matches = plan.rebuilds[target]
                 try:
@@ -406,13 +537,25 @@ def commit(plan):
                     if not matches():
                         raise RecoveryRequired("Unexpected change outside virtual environment")
                     record["post"][str(i)] = image(target)
-                    save(path, record)
-        for execute in plan.batch:
-            execute()
+                    write_record(path, record)
+        if plan.batch:
+            protected = plan.protected()
+            try:
+                for execute in plan.batch:
+                    execute()
+            finally:
+                if plan.protected() != protected:
+                    raise RecoveryRequired("Native update changed undeclared paths")
         for i, row in enumerate(plan.changes):
             if row["expected"].get("in_place"):
-                record["post"][str(i)] = image(Path(row["path"]))
-                save(path, record)
+                target = Path(row["path"])
+                actual = image(target)
+                if (not actual or actual["kind"] != "tree" or os.path.lexists(target / ".venv")
+                        or plan.tree_hash(target) != row["expected"]["expected_tree_sha256"]
+                        or image(target) != actual):
+                    raise RecoveryRequired("Unapproved native post-image: " + str(target))
+                record["post"][str(i)] = actual
+                write_record(path, record)
         if plan.verify:
             plan.verify()
         for i, row in enumerate(plan.changes):
@@ -420,20 +563,22 @@ def commit(plan):
                 raise RecoveryRequired("Post-image changed")
         if file_snapshot(ctx.config_dir / "overrides.json") != plan.inputs["overrides.json"]:
             raise ValueError("Override changed during commit")
-        record["decision"] = "verified_committed"
-        save(path, record)
+        record["decision"] = "committed"
+        write_record(path, record)
     except Exception as exc:
         try:
             if isinstance(exc, RecoveryRequired):
                 raise exc
             restore(ctx, record, True)
             restore(ctx, record)
-            record["decision"] = "rolled_back"
-            save(path, record)
+            record["decision"] = "aborted"
+            record["rollback_result"] = "verified"
+            write_record(path, record)
             return 1, dict(status="rolled_back", error=str(exc), tx_id=tx_id)
         except Exception as conflict:
-            record["decision"] = "recovery_required"
-            save(path, record)
+            record["decision"] = "pending"
+            record["recovery_reason"] = str(conflict)
+            write_record(path, record)
             raise RecoveryRequired(f"{tx_id}: {conflict}") from exc
     result = dict(status="verified_committed", tx_id=tx_id, changed_any=True)
     try:
@@ -443,15 +588,39 @@ def commit(plan):
     return 0, result
 
 
+def remove_backup(path, kind):
+    if kind == "tree":
+        shutil.rmtree(path)
+    elif kind == "link" and os.name == "nt":
+        os.rmdir(path)
+    else:
+        path.unlink()
+
+
 def rotate(ctx):
     # Only expire confirmed recoverable records. Never sweep unmatched directories.
     records = []
     for path in (ctx.state_dir / "transactions").iterdir():
         item = load_record(ctx, path)
-        if item["decision"] == "verified_committed" and item.get("phase") != "external" and not item.get("expired"):
+        if item["decision"] == "committed" and item.get("phase") != "external" and not item.get("expired"):
             records.append(item)
     records.sort(key=lambda r: r["created_at"], reverse=True)
-    for item in records[5:]:
+    environments = [item["tx_id"] for item in records if item.get("has_venv")]
+    # Walk the known history back from disk. A break pins the entire older
+    # chain for that resource, even when a later transaction replaced Z.
+    frontier = {}
+    conflicts = set()
+    for position, item in enumerate(records):
+        for index, row in enumerate(item["intent"]["changes"]):
+            target = row["path"]
+            if target not in frontier:
+                frontier[target] = image(Path(target))
+            if frontier[target] != item["post"][str(index)]:
+                conflicts.add(target)
+            frontier[target] = row["before"]
+        if (position < 5 or item["tx_id"] in environments[:2]
+                or any(row["path"] in conflicts for row in item["intent"]["changes"])):
+            continue
         identifier = item["tx_id"]
         backups = []
         for index, row in enumerate(item["intent"]["changes"]):
@@ -463,12 +632,7 @@ def rotate(ctx):
         item["expired"] = True
         save(ledger(ctx, identifier), item)
         for backup, kind in backups:
-            if kind == "tree":
-                shutil.rmtree(backup)
-            elif kind == "link" and os.name == "nt":
-                os.rmdir(backup)
-            else:
-                backup.unlink()
+            remove_backup(backup, kind)
 
 
 def state_lock(ctx):
@@ -487,21 +651,25 @@ def execute_external(plan, parent):
     intent = dict(plan.preview(), changes=[], parent=parent)
     record = dict(tx_id=tx_id, phase="external", decision="pending", intent=intent,
                   intent_sha256=digest(intent), created_at=time.time(), post={})
-    save(path, record)
+    write_record(path, record)
+    register_root(plan.ctx, tx_id)
     try:
         code, result = plan.after()
         record["receipt"] = result
         if code == 3:
-            record["decision"] = "recovery_required"
-        elif code and not result.get("changed_any"):
-            record["decision"] = "rolled_back"
+            record["decision"] = "pending"
+            record["recovery_reason"] = result["status"]
+        elif code:
+            record["partial"] = bool(result.get("changed_any"))
+            record["decision"] = "aborted"
         else:
-            record["decision"] = "verified_committed"
-        save(path, record)
+            record["decision"] = "committed"
+        write_record(path, record)
         return code, dict(result, external_tx_id=tx_id)
     except Exception as exc:
-        record["decision"] = "recovery_required"
-        save(path, record)
+        record["decision"] = "pending"
+        record["recovery_reason"] = str(exc)
+        write_record(path, record)
         raise RecoveryRequired(f"{tx_id}: {exc}") from exc
 
 
@@ -529,6 +697,15 @@ def run_gated_write(ctx, args, build):
                 return code, dict(result, **extra)
         except Exception as exc:
             raise RecoveryRequired(str(exc)) from exc
+        if plan.details["command"] == "setup-apply":
+            try:
+                base, _, active = configuration(ctx)
+            except Exception as exc:
+                raise RecoveryRequired("Configuration readback failed") from exc
+            if digest(active) != plan.details["effective_sha256"]:
+                raise RecoveryRequired("Effective configuration readback mismatch")
+            result.update(hosts=active["hosts"], modules=active["modules"],
+                          draft_hosts=base["hosts"], draft_modules=base["modules"])
         return 0, result
 
 
