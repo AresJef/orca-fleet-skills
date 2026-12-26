@@ -86,8 +86,18 @@ def list_host_bots(environment="local"):
             and "server" not in row and row.get("hostId", "local") == "local"]
 
 
-def select_host_worktree(environment):
-    rows = run_orca_routed(["worktree", "list"], environment=environment)["worktrees"]
+def _remaining(deadline, timeout):
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if not remaining > 0:
+        raise TimeoutError("Remote deadline reached")
+    return min(timeout, remaining)
+
+
+def select_host_worktree(environment, *, deadline=None):
+    rows = run_orca_routed(["worktree", "list"], environment=environment,
+                           timeout=_remaining(deadline, 30.0))["worktrees"]
     for row in rows:
         if (row.get("hostId") == "local" and row.get("id") and not row.get("isArchived")
                 and not row.get("isBare") and row.get("available", True)):
@@ -101,47 +111,111 @@ class RemoteSessionTracker:
         self._lock = threading.Lock()
         self._handles = set()
         self._closed = False
+        self._verified = set()
+        self._errors = {}
+        self._creating = 0
+        self._changed = threading.Condition(self._lock)
 
-    def create(self, host_id, *, shell=None):
-        args = ["terminal", "create", "--worktree", select_host_worktree(host_id)]
+    def register(self, host_id, handle):
+        if not all(isinstance(value, str) and value.strip() for value in (host_id, handle)):
+            raise ValueError("Missing host or terminal handle")
+        with self._lock:
+            key = host_id, handle
+            self._verified.discard(key)
+            self._handles.add(key)
+
+    def mark_closed(self, host_id, handle):
+        with self._lock:
+            key = host_id, handle
+            if key in self._handles:
+                self._handles.remove(key)
+                self._verified.add(key)
+
+    def unverified(self):
+        with self._lock:
+            return sorted(self._handles)
+
+    def create(self, host_id, *, shell=None, deadline=None):
+        worktree = select_host_worktree(host_id, deadline=deadline)
+        args = ["terminal", "create", "--worktree", worktree]
         if shell:
             args.extend(["--shell", shell])
         with self._lock:
             if self._closed:
                 raise RuntimeError("Session closed")
-            result = run_orca_routed(args, environment=host_id)
+            self._creating += 1
+        try:
+            result = run_orca_routed(args, environment=host_id, timeout=_remaining(deadline, 30.0))
             handle = result["terminal"]["handle"]
-            if not isinstance(handle, str) or not handle:
-                raise ValueError("Missing terminal handle")
-            self._handles.add((host_id, handle))
+            self.register(host_id, handle)
             return handle
+        finally:
+            with self._changed:
+                self._creating -= 1
+                self._changed.notify_all()
 
-    def close(self, host_id, handle):
+    def close(self, host_id, handle, *, deadline=None):
+        key = host_id, handle
         with self._lock:
-            if (host_id, handle) not in self._handles:
-                return False
-            try:
-                run_orca_routed(["terminal", "close", "--terminal", handle], environment=host_id)
-            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
-                pass
-            try:
-                result = run_orca_routed(["terminal", "list"], environment=host_id)
-                if (result.get("truncated") or result.get("limited")
-                        or any(t["handle"] == handle for t in result["terminals"])):
-                    return False
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
-                return False
-            self._handles.remove((host_id, handle))
-            return True
+            if key not in self._handles:
+                return key in self._verified
+        if deadline is None:
+            deadline = time.monotonic() + 5.0
+        errors = []
+        try:
+            run_orca_routed(["terminal", "close", "--terminal", handle], environment=host_id,
+                            timeout=_remaining(deadline, 30.0) / 2)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"close: {exc}")
+        try:
+            result = run_orca_routed(["terminal", "list"], environment=host_id,
+                                     timeout=_remaining(deadline, 30.0))
+            _remaining(deadline, 30.0)
+            if (not isinstance(result, dict) or result.get("truncated") or result.get("limited")
+                    or not isinstance(result["terminals"], list)
+                    or any(not isinstance(t, dict) or not isinstance(t.get("handle"), str)
+                           or not t["handle"] or t["handle"] == handle for t in result["terminals"])):
+                errors.append("Terminal absence unverified")
+            else:
+                self.mark_closed(host_id, handle)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"list: {exc}")
+        with self._lock:
+            if errors:
+                self._errors.setdefault(key, []).extend(errors)
+            return key in self._verified
 
-    def close_all(self):
+    def close_all(self, *, deadline=None):
+        attempted = set()
+        while True:
+            with self._changed:
+                self._closed = True
+                pending = sorted(self._handles - attempted)
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    break
+                if not pending:
+                    if not self._creating:
+                        break
+                    self._changed.wait(remaining)
+                    continue
+            for index, (host_id, handle) in enumerate(pending):
+                attempted.add((host_id, handle))
+                if deadline is None:
+                    self.close(host_id, handle)
+                else:
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    # Reserve a share of the cleanup window for every remaining host.
+                    cutoff = now + (deadline - now) / (len(pending) - index)
+                    self.close(host_id, handle, deadline=cutoff)
         with self._lock:
-            self._closed = True
-            pending = list(self._handles)
-        for host_id, handle in pending:
-            self.close(host_id, handle)
-        with self._lock:
-            return dict(verified_clean=not self._handles, remaining=sorted(self._handles))
+            errors = [dict(host_id=host, handle=handle, errors=list(messages))
+                      for (host, handle), messages in sorted(self._errors.items())]
+            return dict(verified_clean=not self._handles and not self._creating,
+                        remaining=sorted(self._handles), closed=sorted(self._verified),
+                        creating=self._creating, errors=errors)
 
 
 _ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
@@ -152,16 +226,18 @@ def strip_ansi_conpty(text):
 
 
 def read_terminal_strict(environment, handle, cursor, *, timeout=30.0, until=None,
-                         max_chars=1024 * 1024):
+                         max_chars=1024 * 1024, deadline=None):
     """Return (text, next cursor). A limited slice must lead to another cursor."""
     if type(cursor) is not int or cursor < 0:
         raise ValueError("Invalid starting cursor")
-    deadline = time.monotonic() + timeout
+    cutoff = time.monotonic() + timeout
+    deadline = cutoff if deadline is None else min(deadline, cutoff)
     text = ""
     while time.monotonic() < deadline:
         result = run_orca_routed(["terminal", "read", "--terminal", handle,
                                   "--cursor", str(cursor), "--limit", "1000"],
-                                 environment=environment, timeout=max(.01, deadline-time.monotonic()))
+                                 environment=environment, timeout=_remaining(deadline, timeout))
+        _remaining(deadline, timeout)
         term = result["terminal"]
         if (term.get("truncated") or term.get("source", "stream") != "stream"
                 or term.get("handle", handle) != handle or term.get("oldestCursor", cursor) > cursor):
@@ -185,7 +261,7 @@ def read_terminal_strict(environment, handle, cursor, *, timeout=30.0, until=Non
             return plain, cursor
         if term.get("status") == "exited":
             raise RuntimeError("Terminal exited without frame")
-        time.sleep(.1)
+        time.sleep(_remaining(deadline, .1))
     raise TimeoutError("No complete terminal frame")
 
 
@@ -342,12 +418,13 @@ serve()
 class RemoteHostSession:
     """One terminal per host and phase. Calls accept bytes and return stdout bytes."""
     def __init__(self, environment, platform, target_ops=None, *, tracker=None,
-                 timeout=60.0, shell=None):
+                 timeout=60.0, shell=None, deadline=None):
         self.environment = environment
         self.platform = platform
         self.target_ops = target_ops
         self.tracker = tracker or RemoteSessionTracker()
         self.timeout = timeout
+        self.deadline = deadline
         self.shell = shell
         self.nonce = uuid.uuid4().hex
         self.handle = None
@@ -358,24 +435,32 @@ class RemoteHostSession:
 
     def _send(self, line):
         run_orca_routed(["terminal", "send", "--terminal", self.handle, "--text", line, "--enter"],
-                        environment=self.environment, timeout=self.timeout)
+                        environment=self.environment, timeout=_remaining(self.deadline, self.timeout))
+        _remaining(self.deadline, self.timeout)
+
+    def _read(self, until=None):
+        options = {} if self.deadline is None else {"deadline": self.deadline}
+        text, self.cursor = read_terminal_strict(
+            self.environment, self.handle, self.cursor,
+            timeout=_remaining(self.deadline, self.timeout), until=until, **options)
+        _remaining(self.deadline, self.timeout)
+        return text
 
     def _wait(self, pattern):
         regex = re.compile(self.nonce + pattern)
         def match(text):
             return regex.search(re.sub(r"\s+", "", text))
-        text, self.cursor = read_terminal_strict(self.environment, self.handle, self.cursor,
-                                                timeout=self.timeout, until=match)
-        return match(text)
+        return match(self._read(match))
 
     def open(self):
         if self.handle or self.cleanup or self.platform not in ("darwin", "linux", "windows", "win32"):
             raise ValueError("Invalid session or unknown platform")
         windows = self.platform in ("windows", "win32")
-        self.handle = self.tracker.create(self.environment,
-                                          shell=self.shell or ("powershell.exe" if windows else None))
+        shell = self.shell or ("powershell.exe" if windows else None)
+        options = {} if self.deadline is None else {"deadline": self.deadline}
+        self.handle = self.tracker.create(self.environment, shell=shell, **options)
         try:
-            _, self.cursor = read_terminal_strict(self.environment, self.handle, 0, timeout=self.timeout)
+            self._read()
             self._send(_probe_command(self.platform, self.nonce))
             found = self._wait(r"(?:MISS|OK([A-Za-z0-9+/=]+)\.([0-9a-f]{64}))")
             if not found[1]:
@@ -405,6 +490,7 @@ class RemoteHostSession:
             raise
 
     def _transfer(self, kind, data):
+        _remaining(self.deadline, self.timeout)
         encoded = _b64(data)
         chunks = [encoded[i:i+76] for i in range(0, len(encoded), 76)]
         self._send(f"{kind} {len(chunks)} {_hash(data)}")
@@ -412,8 +498,7 @@ class RemoteHostSession:
             self._send("\n".join(chunks[start:start+6]))
             # Drain input echo during long uploads, before the last batch can produce a reply.
             if start and start % 120 == 0 and start + 6 < len(chunks):
-                _, self.cursor = read_terminal_strict(self.environment, self.handle, self.cursor,
-                                                      timeout=self.timeout)
+                self._read()
 
     def upload(self, kind, data):
         if kind not in ("MEM", "FILE", "ZIP", "GOV") or not self.ready or self.uploaded:
@@ -454,17 +539,25 @@ class RemoteHostSession:
         if not self.handle:
             return self.cleanup
         acknowledged = False
+        error = None
+        # Give the interpreter a separate grace period. Terminal close and
+        # verification then have their own five-second budget in tracker.close.
+        work_deadline, work_timeout = self.deadline, self.timeout
+        self.deadline = time.monotonic() + 2.0
         try:
             if self.ready:
                 self._send("Q")
+                self.timeout = _remaining(self.deadline, self.timeout)
+                self.deadline = None
                 self._wait("BYE" + self.nonce)
                 acknowledged = True
-        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
-            pass
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+            error = str(exc)
         finally:
+            self.deadline, self.timeout = work_deadline, work_timeout
             closed = self.tracker.close(self.environment, self.handle)
             self.cleanup = dict(verified_clean=closed and acknowledged, terminal_closed=closed,
-                                interpreter_clean=acknowledged)
+                                interpreter_clean=acknowledged, interpreter_error=error)
             self.handle = None
             self.ready = False
         return self.cleanup
@@ -477,8 +570,9 @@ class RemoteHostSession:
             raise RuntimeError("Remote cleanup unverified")
 
 
-def run_memory_zip_dispatch(environment, platform, zip_bytes, *, args=(), stdin=b"", **options):
-    with RemoteHostSession(environment, platform, **options) as session:
+def run_memory_zip_dispatch(environment, platform, zip_bytes, *, args=(), stdin=b"",
+                            deadline=None, tracker=None, **options):
+    with RemoteHostSession(environment, platform, deadline=deadline, tracker=tracker, **options) as session:
         session.upload("ZIP", zip_bytes)
         return session.call(stdin, args=args)
 

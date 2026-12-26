@@ -6,8 +6,8 @@ from itertools import combinations
 import json
 import os
 from pathlib import Path
+import re
 import sys
-import time
 
 
 class FleetIdentityError(ValueError):
@@ -195,6 +195,37 @@ def compute_scope_boundary_changed(old_scope, new_scope):
     return canonical_json_bytes(old_scope) != canonical_json_bytes(new_scope)
 
 
+def default_iana_timezone():
+    """Prefer an explicit zone, then POSIX system configuration, then UTC."""
+    def candidates():
+        yield os.getenv("TZ", "").removeprefix(":")
+        if os.name == "posix":
+            try:
+                local = str(Path("/etc/localtime").resolve(strict=True))
+                yield local.partition("/zoneinfo/")[2]
+            except (OSError, RuntimeError):
+                pass
+            try:
+                yield Path("/etc/timezone").read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                pass
+
+    for name in candidates():
+        if name == "UTC":
+            return name
+        if not re.fullmatch(
+                r"(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)"
+                r"(?:/[A-Za-z_][A-Za-z_-]{0,13}){1,2}|Etc/(?:UTC|GMT(?:[+-](?:[0-9]|1[0-4]))?)",
+                name):
+            continue
+        # Check actual zone files where available. Windows may have no tzdb.
+        database = Path("/usr/share/zoneinfo")
+        if os.name == "posix" and database.is_dir() and not (database / name).is_file():
+            continue
+        return name
+    return "UTC"
+
+
 def build_local_only_payload(*, package, install_mode, config_path, config_state,
                              blocked_reason=None, os_platform=None, host_timezone=None,
                              orca_available=False, current_worktree=None, existing_workspaces=(),
@@ -205,7 +236,7 @@ def build_local_only_payload(*, package, install_mode, config_path, config_state
         raise ValueError("Inconsistent blocked reason")
     result = dict(package=package, install_mode=install_mode, config_path=str(config_path),
                   config_state=config_state, blocked_reason=blocked_reason,
-                  os_platform=os_platform or sys.platform, host_timezone=host_timezone or time.tzname[0],
+                  os_platform=os_platform or sys.platform, host_timezone=host_timezone or default_iana_timezone(),
                   orca_available=orca_available, current_worktree=current_worktree,
                   existing_workspaces=list(existing_workspaces), installed_providers=list(installed_providers))
     if extra is not None:

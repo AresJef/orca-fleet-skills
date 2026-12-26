@@ -40,11 +40,43 @@ def validate_no_link_ancestors(path, stop_at=None):
     return path
 
 
+def _windows_long_path(path):
+    # Expand DOS aliases only in the existing prefix. Never resolve a junction
+    # to decide what the expected spelling should be.
+    prefix = path
+    while True:
+        try:
+            before = os.lstat(prefix)
+            break
+        except FileNotFoundError:
+            if prefix == prefix.parent:
+                raise
+            prefix = prefix.parent
+    expand = ctypes.windll.kernel32.GetLongPathNameW
+    expand.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    expand.restype = ctypes.c_uint32
+    size = expand(str(prefix), None, 0)
+    if not size:
+        raise ctypes.WinError()
+    buffer = ctypes.create_unicode_buffer(size)
+    if not 0 < expand(str(prefix), buffer, size) < size:
+        raise OSError("Cannot expand Windows path")
+    if not os.path.samestat(before, os.lstat(prefix)):
+        raise ValueError("Path replaced during expansion")
+    return Path(buffer.value) / path.relative_to(prefix)
+
+
 def canonical_no_link_path(path):
     path = validate_no_link_ancestors(path)
+    expected = _windows_long_path(path) if os.name == "nt" else path
     resolved = path.resolve()
-    if resolved != path:
+    if resolved != expected:
         raise ValueError("Path changed during validation")
+    if os.name == "nt":
+        validate_no_link_ancestors(resolved)
+        validate_no_link_ancestors(path)
+        if _windows_long_path(path) != resolved or resolved.resolve() != resolved:
+            raise ValueError("Path changed during expansion")
     return resolved
 
 
@@ -85,54 +117,151 @@ def ensure_single_hardlink(path):
     return st
 
 
-def verify_private_owner_acl(path):
-    path = validate_no_link_ancestors(path)
-    st = os.lstat(path)
-    if os.name != "nt":
-        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-            raise PermissionError(path)
-        return
-    from ctypes import byref, c_void_p, c_ulong, c_ushort
+def _windows_security_api():
+    from ctypes import c_int, c_uint32, c_void_p, c_wchar_p
     api, kernel = ctypes.windll.advapi32, ctypes.windll.kernel32
+    pointer, word = c_void_p, c_uint32
+    signatures = (
+        (kernel.GetCurrentProcess, pointer, []),
+        (kernel.CloseHandle, c_int, [pointer]),
+        (kernel.LocalFree, pointer, [pointer]),
+        (kernel.CreateFileW, pointer, [c_wchar_p, word, word, pointer, word, word, pointer]),
+        (kernel.GetFileInformationByHandle, c_int, [pointer, pointer]),
+        (api.OpenProcessToken, c_int, [pointer, word, pointer]),
+        (api.GetTokenInformation, c_int, [pointer, word, pointer, word, pointer]),
+        (api.GetNamedSecurityInfoW, word, [c_wchar_p, word, word, pointer, pointer,
+                                           pointer, pointer, pointer]),
+        (api.SetNamedSecurityInfoW, word, [c_wchar_p, word, word, pointer, pointer,
+                                           pointer, pointer]),
+        (api.EqualSid, c_int, [pointer, pointer]),
+        (api.IsWellKnownSid, c_int, [pointer, word]),
+        (api.GetAce, c_int, [pointer, word, pointer]),
+        (api.InitializeAcl, c_int, [pointer, word, word]),
+        (api.CreateWellKnownSid, c_int, [word, pointer, pointer, pointer]),
+        (api.AddAccessAllowedAceEx, c_int, [pointer, word, word, word, pointer]),
+    )
+    for function, result, arguments in signatures:
+        function.restype = result
+        function.argtypes = arguments
+    return api, kernel
+
+
+def _set_private_dacl(api, path, user, default_owner, directory):
+    # ACL header plus at most four ACEs with SECURITY_MAX_SID_SIZE (68) bytes.
+    acl = ctypes.create_string_buffer(8 + 4 * (8 + 68))
+    if not api.InitializeAcl(acl, len(acl), 2):
+        raise ctypes.WinError()
+    principals = [user]
+    if not api.EqualSid(user, default_owner):
+        principals.append(default_owner)
+    for kind in (22, 26):  # LocalSystem, BUILTIN Administrators
+        sid = ctypes.create_string_buffer(68)
+        size = ctypes.c_uint32(len(sid))
+        if not api.CreateWellKnownSid(kind, None, sid, ctypes.byref(size)):
+            raise ctypes.WinError()
+        if not any(api.EqualSid(sid, other) for other in principals):
+            principals.append(sid)
+    for sid in principals:
+        # OBJECT_INHERIT | CONTAINER_INHERIT for private directories, FILE_ALL_ACCESS.
+        if not api.AddAccessAllowedAceEx(acl, 2, 3 if directory else 0, 0x1F01FF, sid):
+            raise ctypes.WinError()
+    validate_no_link_ancestors(path)
+    # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    error = api.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, acl, None)
+    if error:
+        raise ctypes.WinError(error)
+
+
+def _windows_acl(path, *, repair=False, created=False, fd=None):
+    from ctypes import byref, c_void_p, c_uint32
+    api, kernel = _windows_security_api()
     owner, acl, descriptor, token = (c_void_p() for _ in range(4))
-    kernel.GetCurrentProcess.restype = c_void_p
+    pins = []
     try:
-        if api.GetNamedSecurityInfoW(str(path), 1, 5, byref(owner), None, byref(acl),
-                                     None, byref(descriptor)) or not acl.value:
+        if repair:
+            # Deny rename/delete sharing while inspecting and updating by name.
+            # OPEN_REPARSE_POINT ensures even a raced junction is inspected itself.
+            for part in (*reversed(path.parents), path):
+                handle = kernel.CreateFileW(str(part), 0, 3, None, 3, 0x02200000, None)
+                if handle == c_void_p(-1).value:
+                    raise ctypes.WinError()
+                pins.append(handle)
+                info = (c_uint32 * 13)()
+                if not kernel.GetFileInformationByHandle(handle, info):
+                    raise ctypes.WinError()
+                if info[0] & 0x400:
+                    raise PermissionError(part)
+            if fd is None:
+                if not info[0] & 0x10:
+                    raise NotADirectoryError(path)
+            elif info[10] != 1 or _identity(fd) != (info[7], info[11], info[12]):
+                raise PermissionError("Lock replaced or aliased")
+        if (api.GetNamedSecurityInfoW(str(path), 1, 5, byref(owner), None, byref(acl),
+                                     None, byref(descriptor)) or not owner.value or not acl.value):
             raise PermissionError(path)
-        if not api.OpenProcessToken(c_void_p(kernel.GetCurrentProcess()), 8, byref(token)):
+        if not api.OpenProcessToken(kernel.GetCurrentProcess(), 8, byref(token)):
             raise ctypes.WinError()
-        size = c_ulong()
-        api.GetTokenInformation(token, 1, None, 0, byref(size))
-        user = ctypes.create_string_buffer(size.value)
-        if not api.GetTokenInformation(token, 1, user, size, byref(size)):
-            raise ctypes.WinError()
-        if not api.EqualSid(owner, c_void_p.from_buffer(user)):
+
+        def token_sid(kind):
+            size = c_uint32()
+            api.GetTokenInformation(token, kind, None, 0, byref(size))
+            buffer = ctypes.create_string_buffer(size.value)
+            if not api.GetTokenInformation(token, kind, buffer, len(buffer), byref(size)):
+                raise ctypes.WinError()
+            # from_buffer retains the backing TOKEN_USER or TOKEN_OWNER storage.
+            return c_void_p.from_buffer(buffer)
+
+        user, default_owner = token_sid(1), token_sid(4)
+        if not (api.EqualSid(owner, user) or api.EqualSid(owner, default_owner)):
             raise PermissionError(path)
-        # Only the owner, LocalSystem and built-in Administrators may receive access.
-        for index in range(c_ushort.from_address(acl.value + 4).value):
+        tighten = created
+        for index in range(ctypes.c_ushort.from_address(acl.value + 4).value):
             ace = c_void_p()
             if not api.GetAce(acl, index, byref(ace)):
                 raise ctypes.WinError()
-            kind = ctypes.c_ubyte.from_address(ace.value).value
+            kind, flags = (ctypes.c_ubyte * 2).from_address(ace.value)
             if kind == 1:  # ACCESS_DENIED_ACE
                 continue
             if kind != 0:
                 raise PermissionError(path)
             sid = c_void_p(ace.value + 8)
-            if not (api.EqualSid(owner, sid) or api.IsWellKnownSid(sid, 22)
-                    or api.IsWellKnownSid(sid, 26)):
+            if (api.EqualSid(user, sid) or api.EqualSid(default_owner, sid)
+                    or api.IsWellKnownSid(sid, 22) or api.IsWellKnownSid(sid, 26)):
+                continue
+            if not repair or not flags & 0x10:  # Never rewrite an explicit foreign grant.
                 raise PermissionError(path)
+            tighten = True
+        if repair and tighten:
+            _set_private_dacl(api, path, user, default_owner, fd is None)
     finally:
         if token.value:
             kernel.CloseHandle(token)
         if descriptor.value:
             kernel.LocalFree(descriptor)
+        for handle in reversed(pins):
+            kernel.CloseHandle(handle)
+
+
+def verify_private_owner_acl(path):
+    path = validate_no_link_ancestors(path)
+    st = os.lstat(path)
+    if os.name == "nt":
+        _windows_acl(path)
+    elif st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise PermissionError(path)
 
 
 def ensure_private_dir(path):
     path = canonical_no_link_path(path)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700, parents=True)
+        created = True
+    except FileExistsError:
+        if not path.is_dir():
+            raise
+        created = False
+    if os.name == "nt":
+        _windows_acl(validate_no_link_ancestors(path), repair=True, created=created)
     verify_private_owner_acl(path)
     if os.name != "nt" and stat.S_IMODE(os.lstat(path).st_mode) != 0o700:
         os.chmod(path, 0o700)
@@ -163,7 +292,8 @@ def _identity(fd):
     import msvcrt
     info = (ctypes.c_uint32 * 13)()
     handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
-    if ctypes.windll.kernel32.GetFileInformationByHandle(handle, info):
+    _, kernel = _windows_security_api()
+    if kernel.GetFileInformationByHandle(handle, info):
         if info[11] or info[12]:
             return info[7], info[11], info[12]
     if not st.st_ino:
@@ -191,7 +321,17 @@ class KernelFileLock:
                 ensure_single_hardlink(self.path)
             except FileNotFoundError:
                 pass
-            self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            if os.name == "nt":
+                try:
+                    self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    created = True
+                except FileExistsError:
+                    self.fd = os.open(self.path, os.O_RDWR)
+                    created = False
+                ensure_single_hardlink(self.path)
+                _windows_acl(self.path, repair=True, created=created, fd=self.fd)
+            else:
+                self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
             verify_private_owner_acl(self.path)
             if os.name != "nt" and os.fstat(self.fd).st_mode & 0o077:
                 raise PermissionError("Lock file must be private")
