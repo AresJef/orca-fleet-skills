@@ -106,7 +106,7 @@ class Sources:
         self.cache = state / "cache"
         self.loaded = {}
 
-    def github(self, repo, ref):
+    def github(self, repo, ref, metadata_only=False):
         key = fs.digest([repo, ref])
         refs = fs.ensure_private_dir(self.cache) / "refs.json"
         records = fs.read_json(refs) if refs.exists() else {}
@@ -127,27 +127,48 @@ class Sources:
         cache_id = fs.digest([repo, commit])
         path = fs.ensure_private_dir(self.cache / "archives") / (cache_id + ".tar.gz")
         manifest = fs.ensure_private_dir(self.cache / "manifests") / (cache_id + ".json")
-        if fs.validate_no_link_ancestors(manifest).exists() and fs.validate_no_link_ancestors(path).exists():
+        meta = None
+        if fs.validate_no_link_ancestors(manifest).exists():
             meta = fs.read_json(manifest)
+            checksum = meta.pop("integrity")
+            fs.require(checksum == fs.digest(meta) and meta["commit"] == commit and meta["repo"] == repo,
+                       "Cache manifest mismatch")
+            meta["integrity"] = checksum
+            if metadata_only:
+                return meta["files"], meta["exec_files"], commit
+        if meta and fs.validate_no_link_ancestors(path).exists():
             raw = fs.read_bytes(path)
             fs.require(meta["sha256"] == fs.sha256_bytes(raw) and meta["commit"] == commit,
                        "Cached archive changed")
         else:
             raw = fetch(f"https://codeload.github.com/{repo}/tar.gz/{commit}")["data"]
         files, executable = unpack_archive(raw)
-        info = dict(commit=commit, sha256=fs.sha256_bytes(raw), exec_files=executable,
+        for name, data in files.items():
+            if name.split("/")[-1] == "SKILL.md":
+                fs.require(data.decode().strip(), "Empty SKILL.md")
+        info = dict(repo=repo, commit=commit, sha256=fs.sha256_bytes(raw), exec_files=executable,
                     files={p: fs.sha256_bytes(b) for p, b in files.items()})
-        if not path.exists() or not manifest.exists():
+        info["integrity"] = fs.digest(info)
+        fs.require(not meta or meta == info, "Archive disagrees with pinned manifest")
+        if not meta or not path.exists():
             fs.atomic_write_bytes(path, raw)
             fs.atomic_write_json(manifest, info)
-        else:
-            fs.require(fs.read_json(manifest) == info, "Cache manifest mismatch")
-        return files, executable, commit
+        fs.ensure_single_hardlink(path)
+        os.utime(path, None)
+        # Keep at most eight compressed archives (40 MiB). Metadata survives eviction.
+        archives = []
+        for candidate in path.parent.glob("*.tar.gz"):
+            if re.fullmatch(r"[a-f0-9]{64}\.tar\.gz", candidate.name):
+                archives.append((fs.ensure_single_hardlink(candidate).st_mtime_ns, candidate))
+        for _, stale in sorted(archives)[:-8]:
+            stale.unlink(missing_ok=True)
+        return info["files"] if metadata_only else files, executable, commit
 
-    def tree(self, source):
+    def tree(self, source, metadata_only=False):
         kind = source["type"]
         default_ref = "HEAD" if kind == "git" else "main"
         key = (kind, source.get("repo") or source.get("path"), source.get("ref", default_ref))
+        key = (*key, metadata_only)
         if key not in self.loaded:
             if kind == "github":
                 self.loaded[key] = self.github(*key[1:])
@@ -200,10 +221,11 @@ class Sources:
             selected[name] = dict(rows[winner], candidates=sorted(rows))
         return selected
 
-    def packages(self, config):
+    def packages(self, config, check=False):
         packages = {}
         for source in config["skillSources"]:
-            files, executable, revision = self.tree(source)
+            light = check and source["type"] == "github"
+            files, executable, revision = self.tree(source, light)
             if "SKILL.md" in files:
                 fallback = Path(source.get("subdir") or source.get("path") or source["repo"]).name
                 roots = {source.get("name", fallback): ""}
@@ -216,7 +238,12 @@ class Sources:
                 fs.require(name.casefold() not in {k.casefold() for k in packages}, "Duplicate skill")
                 blobs = {p[len(prefix):]: data for p, data in files.items() if p.startswith(prefix)}
                 intent = source.get("exec_files", [p[len(prefix):] for p in executable if p.startswith(prefix)])
-                info = fs.package_info(blobs, intent)
+                if light:
+                    fs.unique_paths(blobs)
+                    fs.require(set(intent) <= blobs.keys(), "Missing executable")
+                    info = dict(files=blobs, exec_files=sorted(intent), content_sha256=fs.digest(blobs))
+                else:
+                    info = fs.package_info(blobs, intent)
                 contract = source.get("contract", {})
                 required = set(contract.get("requiredFiles", []))
                 fs.require(required <= blobs.keys() and (not contract.get("strictFileSet")

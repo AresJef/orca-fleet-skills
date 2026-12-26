@@ -136,16 +136,18 @@ def check_health(ctx):
                     raise ValueError("BOT_PENDING_INTENT_PRESENT: " + str(file))
                 continue
             if directory == fs.backup_root():
-                record = fs.load_manifest(file.name)
+                record = fs.history(file.name)
                 ledger = fs.ledger_path(record)
                 if ledger.exists():
                     fs.require(fs.read_json(ledger) == record, "Ledger mismatch")
             else:
                 fs.require(file.suffix == ".json", "Unexpected ledger entry")
-                record = fs.validate_manifest(fs.read_json(file))
+                record = fs.read_json(file)
+                fs.require(not record.get("remote_intent"), "Unresolved remote transaction " + file.stem)
+                fs.validate_manifest(record)
                 fs.require(record["tx_id"] == file.stem, "Mismatched ledger ID")
                 if record["env_id"] == "local":
-                    fs.require(fs.load_manifest(file.stem) == record, "Missing local backup")
+                    fs.require(fs.history(file.stem) == record, "Missing local backup")
             fs.require(record["decision"] in fs.TERMINAL, "Unsettled transaction " + record["tx_id"])
 
 

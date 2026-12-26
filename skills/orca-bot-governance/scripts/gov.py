@@ -57,6 +57,13 @@ def early_entry():
     spec = importlib.util.spec_from_file_location("_target_ops", scripts / "_target_ops.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    sys.modules["_target_ops"] = module
+    for key in actual:
+        if key.endswith(".py"):
+            compile((root / key).read_bytes(), key, "exec")
+    # Exercise normal imports without entering CLI discovery or reading configuration.
+    import runpy
+    runpy.run_path(str(scripts / "gov.py"), run_name="_startup_probe")
     module.self_phase(path, phase, args.decision)
 
 
@@ -210,11 +217,70 @@ def preview_host(ctx, host, rows, blobs, inventory=None):
         for item in rows:
             if unknown:
                 item["unregistered_installed"] = unknown[item["bot_id"]]
-            if item.get("skill") in blobs:
+            if item["action"] != "check" and item.get("skill") in blobs:
                 item["payload"] = sources.difference(blobs[item["skill"]], item["expected"]["before"])
                 if session:
                     sources.pack(dict(op="apply", request={k: v for k, v in item.items() if k != "payload"},
                                       payload=item["payload"], self_bot_id=ctx.self_bot_id))
+
+
+def remote_intent(ledger, request, checksum):
+    previous = fs.read_json(ledger) if ledger.exists() else None
+    if previous and previous.get("remote_intent"):
+        previous = previous["verified_swap"]
+    if previous:
+        fs.validate_manifest(previous)
+    recovery = request["action"] in ("rollback", "cleanup-backups")
+    fs.require(bool(previous) == recovery, "Unexpected controller ledger")
+    if previous:
+        fs.require(previous["integrity"] == request["expected"]["integrity"], "Remote ledger drift")
+    intent = {k: request[k] for k in ("tx_id", "env_id", "platform", "bot_id", "kind", "action")}
+    intent.update(remote_intent=True, plan_sha256=checksum, previous=previous,
+                  skill=request.get("skill"), expected=request["expected"])
+    intent["integrity"] = fs.digest(intent)
+    fs.atomic_write_json(ledger, intent)
+    return intent
+
+
+def reconcile(session, ledger, intent):
+    tx = intent["tx_id"]
+    fs.require(ledger.stem == tx and intent["integrity"] == fs.digest(
+        {k: v for k, v in intent.items() if k != "integrity"}), "Damaged remote intent")
+    status = session.tx_status(tx)
+    previous = intent["previous"]
+    if status.get("missing") and not previous:
+        target = {k: intent[k] for k in ("tx_id", "bot_id", "skill", "kind")}
+        probe = rpc(session, dict(op="verify_absent", target=target))
+        fs.require(status["tx_id"] == tx and probe["live_path"] == intent["expected"]["live_path"]
+                   and probe["current"] == intent["expected"]["before"], "Unconfirmed remote absence")
+        ledger.unlink()
+        return dict(decision="not_applied", tx_id=tx)
+    if status.get("missing"):
+        fs.require(status["tx_id"] == tx and intent["action"] == "cleanup-backups"
+                   and status.get("cleanup") == dict(integrity=previous["integrity"],
+                                                     plan_sha256=intent["plan_sha256"]),
+                   "Missing remote transaction, inspect host before retry")
+        ledger.unlink()
+        return dict(decision="cleaned", tx_id=tx)
+    result = fs.validate_manifest(status["manifest"])
+    fs.require(all(result[k] == intent[k] for k in ("tx_id", "env_id", "platform", "bot_id", "kind")),
+               "Unexpected remote target")
+    expected = previous or intent["expected"]
+    fs.require(all(result[k] == expected[k] for k in ("before", "after", "live_path"))
+               and result["plan_sha256"] == (previous or intent)["plan_sha256"], "Remote plan drift")
+    if status.get("pending") or result["decision"] == "prepared":
+        fs.require("swap" in status, "Unresolved remote write")
+        intent["verified_swap"] = result
+        intent.pop("integrity")
+        intent["integrity"] = fs.digest(intent)
+        fs.atomic_write_json(ledger, intent)
+        return result
+    else:
+        wanted = result["after" if result["decision"] == "committed" else "before"]
+        fs.require(status["current"] == wanted or (previous and status["current"] == intent["expected"]["live"]),
+                   "Remote third value")
+    fs.atomic_write_json(ledger, result)
+    return result
 
 
 def preview(ctx, command, opts):
@@ -234,9 +300,19 @@ def preview(ctx, command, opts):
             fs.tx_root(tx)
             ledger = ctx.state_dir / "tx" / (tx + ".json")
             if fs.validate_no_link_ancestors(ledger).exists():
-                m = fs.validate_manifest(fs.read_json(ledger))
+                m = fs.read_json(ledger)
+                if m.get("remote_intent"):
+                    fs.require(m["tx_id"] == tx and m["env_id"] != "local", "Invalid remote intent")
+                    with channel(m["env_id"], m["platform"]) as session:
+                        m = reconcile(session, ledger, m)
+                    if m["decision"] in ("cleaned", "not_applied"):
+                        continue
+                    if (command == "rollback" and m["decision"] == "rolled_back"
+                            and not fs.read_json(ledger).get("remote_intent")):
+                        continue
+                fs.validate_manifest(m)
             else:
-                m = fs.load_manifest(tx)
+                m = fs.history(tx)
             fs.require(m["tx_id"] == tx, "Transaction mismatch")
             if m["kind"] == "controller_config":
                 if m["config_dir"] != str(ctx.config_dir) and "tx_id" not in opts:
@@ -276,7 +352,7 @@ def preview(ctx, command, opts):
                     fs.require(requested != "all", "Explicit skill required")
                     skills = [dict(skill=fs.identifier(requested))]
                 else:
-                    packages = source.packages(settings)
+                    packages = source.packages(settings, check=command == "skills check")
                     if command == "skills check":
                         for host, platform, bot_id in targets:
                             inventory.setdefault(host, ([], set(packages)))[0].append(bot_id)
@@ -317,9 +393,11 @@ def preview(ctx, command, opts):
             for future in futures:
                 future.result()
     if command.endswith(" check"):
-        return dict(status="checked", targets=[dict(bot_id=i["bot_id"], skill=i.get("skill"),
+        return dict(status="checked", targets=[dict(bot_id=i["bot_id"], env_id=i["env_id"], skill=i.get("skill"),
                                                     unregistered_installed=i.get("unregistered_installed", []),
                                                     **i["expected"]) for i in items])
+    if rescue and not items:
+        return dict(status="reconciled", targets=[])
     fs.require(items, "Empty plan")
     return state.plan(ctx, command, items, **metadata)
 
@@ -331,7 +409,14 @@ def run_helper(m):
                "Helper changed")
     raw = fs.read_bytes(path)
     fs.require(fs.loads_strict_json(raw.decode()) == m, "Prepared manifest drift")
-    subprocess.run([sys.executable, "-I", "-B", "-S", helper, path, fs.sha256_bytes(raw)],
+    receipts = {}
+    for decision in fs.TERMINAL:
+        final = dict(m, decision=decision)
+        final.pop("integrity")
+        final["integrity"] = fs.digest(final)
+        receipts[decision] = fs.digest(final)
+    subprocess.run([sys.executable, "-I", "-B", "-S", helper, path, fs.sha256_bytes(raw),
+                    json.dumps(receipts)],
                    check=True, cwd=path.parent, close_fds=True)
     result = fs.load_manifest(m["tx_id"])
     fs.require(result["decision"] in fs.TERMINAL and fs.read_json(fs.ledger_path(result)) == result,
@@ -350,23 +435,23 @@ def apply_item(ctx, session, item, checksum):
             return run_helper(result)
         return result
     ledger = fs.ensure_private_dir(ctx.state_dir / "tx") / (tx + ".json")
+    if request["expected"].get("changed") is False:
+        return dict(decision="no_change")
+    intent = remote_intent(ledger, request, checksum)
     try:
         result = rpc(session, message)
-    except Exception as exc:
-        status = session.tx_status(tx)
-        result = fs.validate_manifest(status["manifest"])
-        fs.require(result["tx_id"] == tx and result["decision"] in fs.TERMINAL and
-                   status["current"] == result["after" if result["decision"] == "committed" else "before"],
-                   "Unverified remote transaction")
-        if (request["action"] == "cleanup-backups"
-                or (request["action"] == "rollback" and result["decision"] != "rolled_back")
-                or (request["action"] != "rollback" and (result["decision"] != "committed"
-                    or result["plan_sha256"] != checksum))):
-            raise RuntimeError("Unconfirmed remote recovery") from exc
-    if result["decision"] == "cleaned":
+    except Exception:
+        result = reconcile(session, ledger, intent)
+        fs.require("verified_swap" not in intent, "Remote swap requires approved recovery")
+    wanted = {"rollback": "rolled_back", "cleanup-backups": "cleaned"}.get(request["action"], "committed")
+    fs.require(result["decision"] == wanted and result["tx_id"] == tx, "Remote action unresolved")
+    if wanted == "cleaned":
         ledger.unlink(missing_ok=True)
-    elif result["decision"] != "no_change":
-        fs.require(fs.validate_manifest(result)["tx_id"] == tx, "Wrong remote transaction")
+    else:
+        fs.validate_manifest(result)
+        fs.require(result["plan_sha256"] == (intent["previous"] or intent)["plan_sha256"]
+                   and result["bot_id"] == request["bot_id"] and result["env_id"] == request["env_id"],
+                   "Remote receipt mismatch")
         fs.atomic_write_json(ledger, result)
     return result
 
@@ -387,9 +472,9 @@ def execute(ctx, command, path):
                                        pause_after_first=False, parent=record["plan_sha256"])
                 return dict(status="canary_verified", completed=completed, remaining=remaining)
             host = item["env_id"]
-            if host not in sessions:
-                sessions[host] = stack.enter_context(channel(host, item["platform"]))
             try:
+                if host not in sessions:
+                    sessions[host] = stack.enter_context(channel(host, item["platform"]))
                 result = apply_item(ctx, sessions[host], item, record["plan_sha256"])
             except Exception as exc:
                 return dict(status="stopped", completed=completed, error=str(exc),

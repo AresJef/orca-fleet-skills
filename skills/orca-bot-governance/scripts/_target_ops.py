@@ -645,6 +645,8 @@ def check_references(bot, soul, changes):
     cache = dict(changes)
     aliases = {key.casefold(): key for key in changes}
     pattern = r"(?<![\w.-])skills/([a-zA-Z0-9_.-]+)(?:/([^\s\x22\x27<>\x60|)\]}]+))?"
+    lists = [m.span(1) for m in re.finditer(
+        r"""(?im)\bexec_files\b["']?\s*[:=]\s*(\[[^\]]*\]|(?:[ \t]*-[ \t]+[^\n]+\n?)+|[^\n]*)""", text)]
     for match in re.finditer(pattern, text):
         key = identifier(match[1].rstrip(".,;"))
         require(aliases.get(key.casefold(), key) == key, "R04 ambiguous package spelling")
@@ -652,14 +654,21 @@ def check_references(bot, soul, changes):
             cache[key] = snapshot(bot / "skills" / key, "private_skill")
         info = cache[key]
         require(info, "R04 missing skill: " + key)
-        rel = (match[2] or "").rstrip(".,;:!?，。").rstrip("/")
+        raw = (match[2] or "").rstrip(".,;:!?，。")
+        rel = raw.rstrip("/")
+        prefix = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
+        executable = (any(start <= match.start() < end for start, end in lists)
+                      or re.search(r"""(?:exec|run)\s*[:=]?\s*["']?\s*$""", prefix)
+                      or re.search(r"(?:^|\x60|[$] )\./$", prefix))
         if rel:
             portable(rel)
-            require(rel in info["files"] or any(p.startswith(rel + "/") for p in info["files"]),
-                    "R04 missing file: " + rel)
-            prefix = text[max(0, match.start() - 80):match.start()]
-            if os.name != "nt" and (re.search(r"(?:exec_files|exec|run)\s*[:=]?\s*[\[\"']*\s*$", prefix)
-                                    or re.search(r"(?:^|\n|\x60|[$] )\./$", prefix)):
+            if raw.endswith("/") and not executable:
+                require(any(p.startswith(raw) for p in info["files"]), "R04 missing directory: " + rel)
+            else:
+                require(rel in info["files"], "R04 missing file: " + rel)
+        if executable:
+            require(rel and not raw.endswith("/"), "R04 expected executable file")
+            if os.name != "nt":
                 require(rel in info["exec_files"], "R04 missing executable: " + rel)
 
 
@@ -867,18 +876,25 @@ def save_manifest(m, decision):
         require(read_json(dest) == m, "Ledger readback failed")
 
 
-def load_manifest(tx_id):
+def history(tx_id):
     path = tx_root(tx_id) / "manifest.json"
     verify_private_owner_acl(path.parent)
     m = validate_manifest(read_json(path))
+    require(m["tx_id"] == tx_id and backup_matches(m), "Transaction or backup mismatch")
+    return m
+
+
+def load_manifest(tx_id):
+    m = history(tx_id)
     bot, live = location(m)
+    if "bot_identity" in m:
+        require(m["bot_identity"] == [bot.stat().st_dev, bot.stat().st_ino], "Replaced Bot directory")
     require(m["tx_id"] == tx_id and str(bot) == m["bot_dir"] and str(live) == m["live_path"],
             "Transaction target changed")
     if m["kind"] == "private_skill":
         stage = canonical_no_link_path(bot / ".tmp-obg-stage" / tx_id)
         require(m["old_path"] == str(stage / ".old") and m["new_path"] == str(stage / "new"),
                 "Stage mismatch")
-    require(backup_matches(m), "Backup mismatch")
     return m
 
 
@@ -907,6 +923,8 @@ def prepare(req, image, state, payload):
                   "allow_two_step_swap", "allow_referenced", "plan_sha256"):
         if field in req:
             m[field] = req[field]
+    if m["kind"] != "controller_config":
+        m["bot_identity"] = [bot.stat().st_dev, bot.stat().st_ino]
     require(not ledger_path(m).exists(), "Existing ledger")
     backup = backup_path(m)
     ensure_private_dir(backup.parent)
@@ -921,7 +939,7 @@ def prepare(req, image, state, payload):
         stage = parent / m["tx_id"]
         stage.mkdir(mode=0o700)
         require(stage.stat().st_dev == live.parent.stat().st_dev, "Cross-volume stage")
-        m.update(old_path=str(stage / ".old"), new_path=str(stage / "new"))
+        m.update(direction="forward", old_path=str(stage / ".old"), new_path=str(stage / "new"))
         files = {}
         if m["before"]:
             files = scan_tree(live)[0]
@@ -1006,7 +1024,7 @@ def verify_result(m, wanted, allow_broken=False):
         check_references(bot, optional_bytes(bot / "SOUL.md"), {})
 
 
-def commit(req, image, data, state, payload):
+def commit(req, image, data, state, payload, lock):
     bot, live = location(req)
     if not image["changed"]:
         return dict(decision="no_change")
@@ -1017,12 +1035,14 @@ def commit(req, image, data, state, payload):
     if m["kind"] != "controller_config":
         require(snapshot(bot / "SOUL.md", "soul") == m["soul_sha256"], "SOUL drift")
     if m["kind"] == "private_skill":
+        begin_swap(lock, m)
         try:
             swap(m)
         except Exception:
             if snapshot(live, m["kind"]) == m["before"]:
                 save_manifest(m, "rolled_back")
                 clear_stage(m)
+                clear_pending_intent(lock)
             raise
     else:
         if m["kind"] == "controller_config":
@@ -1033,6 +1053,7 @@ def commit(req, image, data, state, payload):
     save_manifest(m, "committed")
     if m["kind"] == "private_skill":
         clear_stage(m)
+        clear_pending_intent(lock)
     return m
 
 
@@ -1064,16 +1085,70 @@ def self_phase(path, phase, decision=None):
             clear_stage(m)
 
 
-def rescue(req, own_id, apply):
-    m = load_manifest(req["tx_id"])
-    bot, live = location(m)
+def begin_swap(lock, m):
+    write_pending_intent(lock, tx_id=m["tx_id"], manifest_path=manifest_path(m),
+                         live_path=m["live_path"], old_path=m["old_path"])
+
+
+def matching_pending(lock, m):
+    path = _pending_path(lock)
+    if not path.exists():
+        return False
+    intent = read_json(path)
+    require(all(intent[k] == m[k] for k in ("tx_id", "live_path", "old_path"))
+            and intent["manifest_path"] == str(manifest_path(m)), "Unrelated pending intent")
+    return True
+
+
+def swap_state(m, current):
+    new, old = Path(m["new_path"]), Path(m["old_path"])
+    if new.parent.exists():
+        require(set(new.parent.iterdir()) <= {new, old}, "Unknown stage entries")
+    staged = snapshot(new, m["kind"])
+    displaced = snapshot(old, m["kind"])
+    start, end = m["before"], m["after"]
+    if m["direction"] == "reverse":
+        start, end = end, start
+    triple = current, displaced, staged
+    require(m["direction"] in ("forward", "reverse"), "Invalid swap direction")
+    valid = [(start, None, end), (None, start, end), (end, start, None),
+             (end, None, start), (end, None, None)]
+    if m["direction"] == "reverse" or m["decision"] in TERMINAL:
+        valid.append((start, None, None))
+    require(triple in valid, "THIRD_VALUE: unrecognized swap state")
+    return dict(direction=m["direction"], staged=staged, displaced=displaced)
+
+
+def rescue(req, own_id, apply, lock):
     action = req["action"]
-    require(m["decision"] in TERMINAL, "Unsettled transaction")
-    current = snapshot(live, m["kind"])
+    cleanup = action == "cleanup-backups"
+    m = history(req["tx_id"]) if cleanup else load_manifest(req["tx_id"])
+    bot, live = Path(m["bot_dir"]), Path(m["live_path"])
+    pending = matching_pending(lock, m)
+    skill = m["kind"] == "private_skill"
+    recovering = m["decision"] == "prepared" or pending
+    if recovering:
+        require(not cleanup and skill and not m["target_self"], "Unsettled transaction")
+    current = None if cleanup else snapshot(live, m["kind"])
     image = dict(integrity=m["integrity"], live=current, decision=m["decision"])
+    if cleanup:
+        image["offline"] = not bot.exists()
+        if not image["offline"] and m["kind"] != "controller_config":
+            image["offline"] = (not (bot / "bot.json").exists()
+                                or read_json(bot / "bot.json")["id"] != m["bot_id"]
+                                or m.get("bot_identity") != [bot.stat().st_dev, bot.stat().st_ino])
+    if recovering:
+        image.update(swap=swap_state(m, current), pending=pending)
+        ledger = ledger_path(m)
+        if ledger.exists():
+            other = validate_manifest(read_json(ledger))
+            mutable = {"decision", "direction", "integrity"}
+            require({k: v for k, v in other.items() if k not in mutable}
+                    == {k: v for k, v in m.items() if k not in mutable}, "Unrelated ledger")
+            image["ledger"] = other["integrity"]
     if action == "rollback":
         guard_self(dict(m, action=action), own_id)
-        require(m["decision"] == "committed" and current == m["after"], "THIRD_VALUE")
+        require(recovering or (m["decision"] == "committed" and current == m["after"]), "THIRD_VALUE")
         if m["kind"] == "soul":
             check_references(bot, optional_bytes(backup_path(m)), {})
         elif m["kind"] == "private_skill":
@@ -1089,18 +1164,34 @@ def rescue(req, own_id, apply):
         return image
     require(digest(image) == digest(req["expected"]), "Rescue plan drift")
     if action == "cleanup-backups":
-        if m["kind"] == "private_skill":
+        if skill and not image["offline"] and "bot_identity" in m:
+            require(load_manifest(m["tx_id"]) == m, "Target changed")
             clear_stage(m)
         ledger = ledger_path(m)
         if ledger.exists():
             require(read_json(ledger) == m, "Ledger drift")
             ledger.unlink()
+        if m["env_id"] != "local":
+            receipts = ensure_private_dir(backup_root().parent / "cleanup-receipts")
+            atomic_write_json(receipts / (m["tx_id"] + ".json"),
+                              dict(integrity=m["integrity"], plan_sha256=req["plan_sha256"]))
         shutil.rmtree(tx_root(m["tx_id"]))
         return dict(decision="cleaned", tx_id=m["tx_id"])
     if m["kind"] == "private_skill":
         if live in Path.cwd().parents or Path.cwd() == live:
             os.chdir(bot)
-        swap(m, reverse=True)
+        if not pending:
+            begin_swap(lock, m)
+        if recovering and current is None and m["before"] and m["after"]:
+            # The first rename completed. Restore X directly from its verified slot.
+            slot = "old_path" if m["direction"] == "forward" else "new_path"
+            move(Path(m[slot]), live)
+        elif current != m["before"]:
+            if recovering:
+                clear_stage(m)
+            m["direction"] = "reverse"
+            save_manifest(m, "prepared")
+            swap(m, reverse=True)
     elif m["existed_before"]:
         atomic_write_bytes(live, read_bytes(backup_path(m)))
     else:
@@ -1109,6 +1200,7 @@ def rescue(req, own_id, apply):
     save_manifest(m, "rolled_back")
     if m["kind"] == "private_skill":
         clear_stage(m)
+        clear_pending_intent(lock)
     return m
 
 
@@ -1128,20 +1220,40 @@ def dispatch(message):
                 result[key] = sorted(p.name for p in directory.iterdir()
                                      if not is_link_or_reparse(p) and p.is_dir()) if directory.exists() else []
         return result
+    if op == "verify_absent":
+        target = message["target"]
+        require(target["kind"] in ("soul", "private_skill"), "Invalid remote target")
+        bot, live = location(target)
+        with acquire_bot_lock(bot):
+            require(not tx_root(target["tx_id"]).exists(), "Transaction appeared")
+            return dict(live_path=str(live), current=snapshot(live, target["kind"]))
     if op == "tx_status":
-        m = load_manifest(message["tx_id"])
-        with acquire_bot_lock(lock_resource(m)):
-            m = load_manifest(message["tx_id"])
-            return dict(manifest=m, current=snapshot(Path(m["live_path"]), m["kind"]))
+        tx = message["tx_id"]
+        if not tx_root(tx).exists():
+            receipt = backup_root().parent / "cleanup-receipts" / (tx + ".json")
+            return dict(missing=True, tx_id=tx, cleanup=read_json(receipt) if receipt.exists() else None)
+        m = history(tx)
+        with acquire_bot_lock(m["bot_dir"], allow_pending_intent=True) as lock:
+            m = history(tx)
+            pending = matching_pending(lock, m)
+            current = snapshot(Path(m["live_path"]), m["kind"])
+            result = dict(manifest=m, current=current, pending=pending)
+            if m["kind"] == "private_skill" and (pending or m["decision"] == "prepared"):
+                result["swap"] = swap_state(load_manifest(tx), current)
+            return result
     require(op in ("preview", "apply"), "Invalid operation")
     apply = op == "apply"
     req = message["request"]
     own_id = message.get("self_bot_id")
     recovery = req["action"] in ("rollback", "cleanup-backups")
-    target = load_manifest(req["tx_id"]) if recovery else req
-    with acquire_bot_lock(lock_resource(target)):
+    target = history(req["tx_id"]) if recovery else req
+    if recovery and target["kind"] != "controller_config":
+        resource = target["bot_dir"]
+    else:
+        resource = lock_resource(target)
+    with acquire_bot_lock(resource, allow_pending_intent=recovery) as lock:
         if recovery:
-            return rescue(req, own_id, apply)
+            return rescue(req, own_id, apply, lock)
         if req.get("target_self"):
             require(own_id == req["bot_id"] and req["skill"] == PACKAGE
                     and req["action"] == "sync", "Invalid self request")
@@ -1153,7 +1265,7 @@ def dispatch(message):
         require(req["action"] in ("sync", "adopt", "tag", "uninstall", "apply")
                 and digest(image) == digest(req["expected"]), "Plan drift")
         state = message.get("state_dir") or backup_root().parent
-        return commit(req, image, data, state, message.get("payload", {}))
+        return commit(req, image, data, state, message.get("payload", {}), lock)
 
 
 if __name__ == "__main__":

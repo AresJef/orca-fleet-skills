@@ -321,11 +321,8 @@ def clear_pending_intent(lock):
     path.unlink()
 # <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_END>>>
 import subprocess
-
-
 def is_transient_lock_error(exc):
     return getattr(exc, "winerror", None) in (5, 32, 33)
-
 
 def retry(action, delays=(0.5, 1, 2, 4, 8)):
     for delay in (*delays, None):
@@ -335,13 +332,10 @@ def retry(action, delays=(0.5, 1, 2, 4, 8)):
             if delay is None or not is_transient_lock_error(exc):
                 raise
             time.sleep(delay)
-
-
 def move(source, target):
     if os.path.lexists(target):
         raise ValueError("Occupied destination")
     source.rename(target)
-
 
 def replace(path, checksum):
     time.sleep(0.5)
@@ -351,7 +345,6 @@ def replace(path, checksum):
         raise ValueError("Manifest drift")
     m = _parse_json(raw.decode())
     live, old, new = (Path(m[k + "_path"]) for k in ("live", "old", "new"))
-
     def call(root, image, phase):
         script = root / "scripts/gov.py"
         ensure_single_hardlink(script)
@@ -360,7 +353,6 @@ def replace(path, checksum):
         args = (["--finalize-self-tx", path, "--decision", phase] if phase in ("committed", "rolled_back")
                 else ["--self-check", "--manifest", path, "--phase", phase])
         subprocess.run([sys.executable, "-I", "-B", "-S", script, *args], check=True, timeout=90)
-
     with acquire_bot_lock(m["bot_dir"]) as lock:
         write_pending_intent(lock, tx_id=m["tx_id"], manifest_path=path, live_path=live, old_path=old)
         call(live, "before", "pre")
@@ -373,12 +365,20 @@ def replace(path, checksum):
             retry(lambda: move(live, new))
             retry(lambda: move(old, live))
             call(live, "before", "rollback_verify")
-            call(live, "before", "rolled_back")
+            decision = "rolled_back"
         else:
-            call(live, "after", "committed")
+            decision = "committed"
+        call(live, "after" if decision == "committed" else "before", decision)
+        ledger = Path(m["state_dir"]) / "tx" / (m["tx_id"] + ".json")
+        for record in (path, ledger):
+            ensure_single_hardlink(record)
+            row = _parse_json(record.read_text(encoding="utf-8"))
+            encoded = json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+            if hashlib.sha256(encoded).hexdigest() != _parse_json(sys.argv[3])[decision]:
+                raise ValueError("Unconfirmed self transaction")
+        if decision == "committed" and os.path.lexists(new.parent):
+            raise ValueError("Stage cleanup incomplete")
         clear_pending_intent(lock)
-
-
 if __name__ == "__main__":
     helper = Path(__file__)
     if helper.name != "replace.py" or helper.parent != Path(sys.argv[1]).parent:
