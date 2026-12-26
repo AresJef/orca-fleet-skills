@@ -483,6 +483,7 @@ def clear_pending_intent(lock):
     path.unlink()
 # <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_END>>>
 import subprocess
+
 def is_transient_lock_error(exc):
     return getattr(exc, "winerror", None) in (5, 32, 33)
 
@@ -494,6 +495,7 @@ def retry(action, delays=(0.5, 1, 2, 4, 8)):
             if delay is None or not is_transient_lock_error(exc):
                 raise
             time.sleep(delay)
+
 def move(source, target):
     if os.path.lexists(target):
         raise ValueError("Occupied destination")
@@ -519,17 +521,28 @@ def replace(path, checksum):
         write_pending_intent(lock, tx_id=m["tx_id"], manifest_path=path, live_path=live, old_path=old)
         call(live, "before", "pre")
         retry(lambda: move(live, old))
-        retry(lambda: move(new, live))
-        try:
-            call(live, "after", "post")
-        except (ValueError, OSError, subprocess.SubprocessError):
+
+        def restore():
+            if os.path.lexists(live):
+                raise ValueError("Occupied live path")
             call(old, "before", "rollback_check")
-            retry(lambda: move(live, new))
-            retry(lambda: move(old, live))
-            call(live, "before", "rollback_verify")
-            decision = "rolled_back"
+            move(old, live)
+
+        decision = "rolled_back"
+        try:
+            retry(lambda: move(new, live))
+        except OSError:
+            retry(restore)
         else:
-            decision = "committed"
+            try:
+                call(live, "after", "post")
+                decision = "committed"
+            except (ValueError, OSError, subprocess.SubprocessError):
+                call(old, "before", "rollback_check")
+                retry(lambda: move(live, new))
+                retry(lambda: move(old, live))
+        if decision == "rolled_back":
+            call(live, "before", "rollback_verify")
         call(live, "after" if decision == "committed" else "before", decision)
         ledger = Path(m["state_dir"]) / "tx" / (m["tx_id"] + ".json")
         for record in (path, ledger):
@@ -541,6 +554,7 @@ def replace(path, checksum):
         if decision == "committed" and os.path.lexists(new.parent):
             raise ValueError("Stage cleanup incomplete")
         clear_pending_intent(lock)
+
 if __name__ == "__main__":
     helper = Path(__file__)
     if helper.name != "replace.py" or helper.parent != Path(sys.argv[1]).parent:

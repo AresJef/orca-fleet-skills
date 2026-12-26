@@ -9,7 +9,7 @@
   远端无记录也须证实前像未动，清理丢回执须核对应清理凭据。reconciled 且无目标仅说明核账结束，不算执行了新回滚。
   失联、清单不符或第三值 Z 继续保留意图，绝不换环境重投。
 - 普通两步换包中断时核 pending、direction、live、displaced、staged。首改名后 live 为空，仅按已核方向从对应槽位复原 X。
-  由 rollback 计划接管可识别状态，明批后锁内复验、恢复并清意图。不认识的组合、未结自更新或 Z 停手，不手删 pending。
+  由 rollback 计划接管可识别状态，明批后锁内复验、恢复并清意图。不认识的组合或 Z 停手，不手删 pending。
 - 审批规则同下。`rollback --apply --plan-file <p>` 核 rolled_back，`cleanup-backups --apply --plan-file <p>` 核 cleaned。
 
 ## 先查再选
@@ -33,6 +33,8 @@ canary 开启且多目标时，第一波获批执行后核 canary_verified 与 c
 1. 锁内保留首备，准备同卷 .tmp-obg-stage、TxManifest 和包外 replace.py，核哈希后释锁。prepared 还未完成。
 2. 辅助程序另取物理 Bot 锁，登记 pending，验 X 与 Y，再移 live 到 .old、新树到 live。仅瞬时占用有界退避。
    新版后检失败由已钉旧版核 .old=X 和 live=Y 再退回，复验 X。锁内核双账终态，提交后清暂存，清 pending 后释锁。
+   第二次改名失败会核 .old=X、new=Y 后尝试回迁。若仍失败，停写并核原事务、首备与两树，仅当 live 缺席才将 .old 改回 live。
+   从复原的原包按上方同一 ID 预演并审批 rollback。锁内仅接受 live=X，核双账 rolled_back、pending 已清和健康状态。
    仅辅助程序自删失败单报清理警告。rolled_back 即使退出 0 仍是更新失败，双账不一致或第三值保现场。
 
 ## 通用审批与读回

@@ -177,11 +177,13 @@ def target_list(ctx, config, opts):
     result = []
     for host in hosts:
         platform = platforms[host]
-        if selector != "all" and host == "local":
-            ids = selector.split(",")
+        if selector == "all":
+            ids = [row["id"] for row in remote.list_host_bots(host)]
         else:
-            rows = remote.list_host_bots(host)
-            ids = [r["id"] for r in rows if selector == "all" or r["id"] in selector.split(",")]
+            ids = state.unique_list(selector.split(","))
+            if host != "local":
+                available = {row["id"] for row in remote.list_host_bots(host)}
+                ids = [key for key in ids if key in available]
         result.extend((host, platform, fs.identifier(key)) for key in ids)
     fs.require(result and len(set(result)) == len(result), "No targets or repeated target")
     if selector != "all":
@@ -233,13 +235,28 @@ def remote_intent(ledger, request, checksum):
     recovery = request["action"] in ("rollback", "cleanup-backups")
     fs.require(bool(previous) == recovery, "Unexpected controller ledger")
     if previous:
-        fs.require(previous["integrity"] == request["expected"]["integrity"], "Remote ledger drift")
+        fs.require(previous["integrity"] == request["expected"]["integrity"]
+                   and all(previous[k] == request[k] for k in ("tx_id", "env_id", "platform", "bot_id", "kind")),
+                   "Remote ledger drift")
     intent = {k: request[k] for k in ("tx_id", "env_id", "platform", "bot_id", "kind", "action")}
     intent.update(remote_intent=True, plan_sha256=checksum, previous=previous,
                   skill=request.get("skill"), expected=request["expected"])
     intent["integrity"] = fs.digest(intent)
     fs.atomic_write_json(ledger, intent)
     return intent
+
+
+def remote_manifest(manifest, intent):
+    result = fs.validate_manifest(manifest)
+    fs.require(all(result[k] == intent[k] for k in ("tx_id", "env_id", "platform", "bot_id", "kind"))
+               and not result["target_self"], "Unexpected remote target")
+    expected = intent["previous"] or intent["expected"]
+    if result["kind"] == "private_skill":
+        fs.require(result["skill"] == (intent["previous"] or intent)["skill"], "Wrong remote skill")
+    fs.require(all(result[k] == expected[k] for k in ("before", "after", "live_path"))
+               and result["plan_sha256"] == (intent["previous"] or intent)["plan_sha256"],
+               "Remote plan drift")
+    return result
 
 
 def reconcile(session, ledger, intent):
@@ -262,14 +279,13 @@ def reconcile(session, ledger, intent):
                    "Missing remote transaction, inspect host before retry")
         ledger.unlink()
         return dict(decision="cleaned", tx_id=tx)
-    result = fs.validate_manifest(status["manifest"])
-    fs.require(all(result[k] == intent[k] for k in ("tx_id", "env_id", "platform", "bot_id", "kind")),
-               "Unexpected remote target")
-    expected = previous or intent["expected"]
-    fs.require(all(result[k] == expected[k] for k in ("before", "after", "live_path"))
-               and result["plan_sha256"] == (previous or intent)["plan_sha256"], "Remote plan drift")
-    if status.get("pending") or result["decision"] == "prepared":
-        fs.require("swap" in status, "Unresolved remote write")
+    result = remote_manifest(status["manifest"], intent)
+    if status.get("pending") or status.get("ledger_mismatch") or result["decision"] == "prepared":
+        if result["kind"] == "private_skill":
+            fs.require("swap" in status, "Unresolved remote swap")
+        else:
+            fs.require(not status.get("pending") and status["current"] in (result["before"], result["after"]),
+                       "Remote third value")
         intent["verified_swap"] = result
         intent.pop("integrity")
         intent["integrity"] = fs.digest(intent)
@@ -445,16 +461,13 @@ def apply_item(ctx, session, item, checksum):
         result = rpc(session, message)
     except Exception:
         result = reconcile(session, ledger, intent)
-        fs.require("verified_swap" not in intent, "Remote swap requires approved recovery")
+        fs.require("verified_swap" not in intent, "Remote transaction requires approved recovery")
     wanted = {"rollback": "rolled_back", "cleanup-backups": "cleaned"}.get(request["action"], "committed")
     fs.require(result["decision"] == wanted and result["tx_id"] == tx, "Remote action unresolved")
     if wanted == "cleaned":
         ledger.unlink(missing_ok=True)
     else:
-        fs.validate_manifest(result)
-        fs.require(result["plan_sha256"] == (intent["previous"] or intent)["plan_sha256"]
-                   and result["bot_id"] == request["bot_id"] and result["env_id"] == request["env_id"],
-                   "Remote receipt mismatch")
+        remote_manifest(result, intent)
         fs.atomic_write_json(ledger, result)
     return result
 

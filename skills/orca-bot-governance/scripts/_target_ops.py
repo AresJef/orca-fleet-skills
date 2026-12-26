@@ -560,6 +560,7 @@ def sha256_file(path):
 
 import base64
 import errno
+from pathlib import PurePosixPath, PureWindowsPath
 import shutil
 import subprocess
 import zlib
@@ -874,15 +875,19 @@ def tx_root(tx_id):
 
 def bot_home(bot_id):
     root = canonical_no_link_path(Path.home() / ".orca/bots")
-    direct = root / identifier(bot_id)
-    candidates = [direct] if direct.exists() else list(root.iterdir())
+    identifier(bot_id)
     matches = []
+    candidates = root.iterdir() if root.is_dir() else ()
     for path in candidates:
-        validate_no_link_ancestors(path)
-        if path.is_dir() and read_json(path / "bot.json")["id"] == bot_id:
-            matches.append(path)
+        try:
+            if is_link_or_reparse(path) or not path.is_dir():
+                continue
+            if read_json(path / "bot.json")["id"] == bot_id:
+                matches.append(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
     require(len(matches) == 1, "Bot missing or ambiguous: " + bot_id)
-    return matches[0]
+    return validate_no_link_ancestors(matches[0])
 
 
 def location(req):
@@ -1006,11 +1011,35 @@ def validate_manifest(m):
             and m["kind"] in ("soul", "private_skill", "controller_config")
             and m["decision"] in (*TERMINAL, "prepared")
             and m["existed_before"] is (m["before"] is not None), "Invalid TxManifest")
-    tx_root(m["tx_id"])
     identifier(m["bot_id"])
-    require(re.fullmatch("[0-9a-f]{64}", m["plan_sha256"]) and Path(m["state_dir"]).is_absolute()
-            and isinstance(m["env_id"], str) and type(m["target_self"]) is bool,
-            "Invalid transaction metadata")
+    require(re.fullmatch("[0-9a-f]{32}", m["tx_id"])
+            and re.fullmatch("[0-9a-f]{64}", m["plan_sha256"])
+            and isinstance(m["env_id"], str) and m["env_id"] and type(m["target_self"]) is bool
+            and m["platform"] in ("windows", "win32", "darwin", "linux")
+            and m["changed"] is True and m["before"] != m["after"]
+            and type(m["created_at"]) in (int, float), "Invalid transaction metadata")
+    # Transport paths belong to the target. Keep their original spelling in the digest.
+    path_type = PureWindowsPath if m["platform"] in ("windows", "win32") else PurePosixPath
+    fields = ["state_dir", "bot_dir", "live_path"]
+    if m["kind"] == "private_skill":
+        fields.extend(("old_path", "new_path"))
+        identifier(m["skill"])
+        require(m["direction"] in ("forward", "reverse") and m["global_untouched"] is True
+                and "global_before" in m, "Incomplete skill manifest")
+    else:
+        require(not m["target_self"] and m["after"] is not None, "Invalid file transaction")
+    if m["kind"] == "controller_config":
+        fields.append("config_dir")
+        require(m["env_id"] == "local" and "overrides" in m, "Invalid configuration manifest")
+    else:
+        require(isinstance(m["bot_identity"], list) and len(m["bot_identity"]) == 2
+                and all(type(number) is int for number in m["bot_identity"])
+                and "soul_sha256" in m, "Missing Bot identity")
+    for field in fields:
+        raw = m[field]
+        require(isinstance(raw, str) and "\x00" not in raw, "Invalid transaction path")
+        path = path_type(raw)
+        require(path.is_absolute() and ".." not in path.parts, "Invalid transaction path: " + field)
     for image in (m["before"], m["after"]):
         if image is not None:
             if m["kind"] == "private_skill":
@@ -1050,7 +1079,8 @@ def load_manifest(tx_id):
     m = history(tx_id)
     bot, live = location(m)
     if "bot_identity" in m:
-        require(m["bot_identity"] == [bot.stat().st_dev, bot.stat().st_ino], "Replaced Bot directory")
+        identity = bot.stat()
+        require(m["bot_identity"] == [identity.st_dev, identity.st_ino], "Replaced target directory")
     require(m["tx_id"] == tx_id and str(bot) == m["bot_dir"] and str(live) == m["live_path"],
             "Transaction target changed")
     if m["kind"] == "private_skill":
@@ -1085,8 +1115,10 @@ def prepare(req, image, state, payload):
                   "allow_two_step_swap", "allow_referenced", "plan_sha256"):
         if field in req:
             m[field] = req[field]
-    if m["kind"] != "controller_config":
-        m["bot_identity"] = [bot.stat().st_dev, bot.stat().st_ino]
+    if m["kind"] == "controller_config":
+        ensure_private_dir(bot)
+    identity = bot.stat()
+    m["bot_identity"] = [identity.st_dev, identity.st_ino]
     require(not ledger_path(m).exists(), "Existing ledger")
     backup = backup_path(m)
     ensure_private_dir(backup.parent)
@@ -1208,7 +1240,6 @@ def commit(req, image, data, state, payload, lock):
             raise
     else:
         if m["kind"] == "controller_config":
-            ensure_private_dir(bot)
             require(snapshot(bot / "overrides.json", m["kind"]) == m["overrides"], "Override drift")
         atomic_write_bytes(live, data)
     verify_result(m, m["after"], m.get("allow_referenced", False))
@@ -1233,6 +1264,14 @@ def self_phase(path, phase, decision=None):
             raise ValueError("Expected active parent lock")
     except OSError as exc:
         require(exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK), "Unknown lock error")
+    if phase == "rollback_check" and not os.path.lexists(m["live_path"]):
+        slots = swap_state(m, None)
+        require(slots["displaced"] == m["before"] and slots["staged"] == m["after"], "THIRD_VALUE")
+        require(global_image(PACKAGE) == m["global_before"], "Global drift")
+        soul = optional_bytes(Path(m["bot_dir"]) / "SOUL.md")
+        require(snapshot(Path(m["bot_dir"]) / "SOUL.md", "soul") == m["soul_sha256"], "SOUL drift")
+        check_references(Path(m["bot_dir"]), soul, {PACKAGE: m["before"]})
+        return
     original = phase in ("pre", "rollback_verify")
     other = Path(m["new_path"] if original else m["old_path"])
     require(package_at(other) == m["after" if original else "before"], "THIRD_VALUE")
@@ -1281,6 +1320,24 @@ def swap_state(m, current):
     return dict(direction=m["direction"], staged=staged, displaced=displaced)
 
 
+def paired_ledger(m):
+    path = ledger_path(m)
+    require(path.exists(), "Missing transaction ledger, preserve backup for inspection")
+    other = validate_manifest(read_json(path))
+    mutable = {"decision", "integrity"}
+    ordinary_swap = m["kind"] == "private_skill" and not m["target_self"]
+    if ordinary_swap:
+        mutable.add("direction")
+    require({k: v for k, v in other.items() if k not in mutable}
+            == {k: v for k, v in m.items() if k not in mutable}, "Unrelated ledger")
+    # save_manifest writes the backup copy first. Only accept splits in that order.
+    if other["decision"] != m["decision"] and not ordinary_swap:
+        require((m["decision"], other["decision"]) in (
+            ("committed", "prepared"), ("rolled_back", "prepared"), ("rolled_back", "committed")),
+            "Inconsistent transaction decisions")
+    return other
+
+
 def rescue(req, own_id, apply, lock):
     action = req["action"]
     cleanup = action == "cleanup-backups"
@@ -1288,9 +1345,12 @@ def rescue(req, own_id, apply, lock):
     bot, live = Path(m["bot_dir"]), Path(m["live_path"])
     pending = matching_pending(lock, m)
     skill = m["kind"] == "private_skill"
-    recovering = m["decision"] == "prepared" or pending
+    require(all(req[k] == m[k] for k in ("env_id", "platform", "kind", "bot_id")),
+            "Wrong transaction target")
+    other = paired_ledger(m) if not skill or m["target_self"] else None
+    recovering = m["decision"] == "prepared" or pending or (other is not None and other != m)
     if recovering:
-        require(not cleanup and skill and not m["target_self"], "Unsettled transaction")
+        require(action == "rollback", "Unsettled transaction")
     current = None if cleanup else snapshot(live, m["kind"])
     image = dict(integrity=m["integrity"], live=current, decision=m["decision"])
     if cleanup:
@@ -1301,16 +1361,25 @@ def rescue(req, own_id, apply, lock):
                                 or not (bot / "bot.json").exists()
                                 or read_json(bot / "bot.json")["id"] != m["bot_id"])
     if recovering:
-        image.update(swap=swap_state(m, current), pending=pending)
-        ledger = ledger_path(m)
-        if ledger.exists():
-            other = validate_manifest(read_json(ledger))
-            mutable = {"decision", "direction", "integrity"}
-            require({k: v for k, v in other.items() if k not in mutable}
-                    == {k: v for k, v in m.items() if k not in mutable}, "Unrelated ledger")
+        if skill:
+            image.update(swap=swap_state(m, current), pending=pending)
+            if m["target_self"]:
+                require(m["decision"] in ("prepared", "rolled_back") and m["before"]
+                        and current == m["before"] and m["skill"] == PACKAGE
+                        and m["direction"] == "forward" and not os.path.lexists(m["old_path"]),
+                        "Self recovery requires restored original live tree")
+                require(snapshot(bot / "SOUL.md", "soul") == m["soul_sha256"], "SOUL drift")
+            elif ledger_path(m).exists():
+                other = paired_ledger(m)
+        else:
+            require(not pending and current in (m["before"], m["after"]), "THIRD_VALUE")
+            if m["decision"] == "rolled_back":
+                require(current == m["before"], "THIRD_VALUE")
+        if other is not None:
             image["ledger"] = other["integrity"]
     if action == "rollback":
-        guard_self(dict(m, action=action), own_id)
+        if not (recovering and m["target_self"]):
+            guard_self(dict(m, action=action), own_id)
         require(recovering or (m["decision"] == "committed" and current == m["after"]), "THIRD_VALUE")
         if m["kind"] == "soul":
             check_references(bot, optional_bytes(backup_path(m)), {})
@@ -1355,10 +1424,14 @@ def rescue(req, own_id, apply, lock):
             m["direction"] = "reverse"
             save_manifest(m, "prepared")
             swap(m, reverse=True)
-    elif m["existed_before"]:
-        atomic_write_bytes(live, read_bytes(backup_path(m)))
-    else:
-        live.unlink()
+    elif current != m["before"]:
+        original = read_bytes(backup_path(m)) if m["existed_before"] else None
+        require(original is None or sha256_bytes(original) == m["before"], "Damaged backup")
+        require(snapshot(live, m["kind"]) == m["after"], "THIRD_VALUE")
+        if original is None:
+            live.unlink()
+        else:
+            atomic_write_bytes(live, original)
     verify_result(m, m["before"])
     save_manifest(m, "rolled_back")
     if m["kind"] == "private_skill":
@@ -1401,8 +1474,14 @@ def dispatch(message):
             pending = matching_pending(lock, m)
             current = snapshot(Path(m["live_path"]), m["kind"])
             result = dict(manifest=m, current=current, pending=pending)
-            if m["kind"] == "private_skill" and (pending or m["decision"] == "prepared"):
-                result["swap"] = swap_state(load_manifest(tx), current)
+            if m["kind"] == "private_skill":
+                if pending or m["decision"] == "prepared":
+                    result["swap"] = swap_state(load_manifest(tx), current)
+            else:
+                result["ledger_mismatch"] = paired_ledger(m) != m
+                if result["ledger_mismatch"] or m["decision"] == "prepared":
+                    load_manifest(tx)
+                    require(current in (m["before"], m["after"]), "THIRD_VALUE")
             return result
     require(op in ("preview", "apply"), "Invalid operation")
     apply = op == "apply"

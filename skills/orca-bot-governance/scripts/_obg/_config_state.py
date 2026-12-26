@@ -144,6 +144,8 @@ def check_health(ctx):
             if directory == fs.backup_root():
                 record = fs.history(file.name)
                 ledger = fs.ledger_path(record)
+                if record["kind"] != "private_skill" or record["target_self"]:
+                    fs.require(ledger.exists(), "Missing transaction ledger " + record["tx_id"])
                 if ledger.exists():
                     fs.require(fs.read_json(ledger) == record, "Ledger mismatch")
             else:
@@ -175,8 +177,8 @@ def local_only(ctx):
         try:
             rows = remote.run_orca_routed(["worktree", "list"], timeout=5)["worktrees"]
             workspaces = [r["id"] for r in rows if r.get("hostId") == "local" and r.get("id")]
-            agents = remote.run_orca_routed(["agent", "list"], timeout=5)["agents"]
-            providers = [r["id"] for r in agents if r.get("installed", True) and r.get("available", True)]
+            agents = remote.run_orca_routed(["agent", "installed"], timeout=5)["agents"]
+            providers = [r["id"] for r in agents]
         except Exception:
             pass  # Optional local inventory never changes transaction health.
     return common.build_local_only_payload(package=fs.PACKAGE, install_mode=ctx.install_mode,
