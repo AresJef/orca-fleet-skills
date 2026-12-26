@@ -9,7 +9,7 @@ import io
 import itertools
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shlex
 import shutil
 import subprocess
@@ -947,6 +947,28 @@ class WindowsAclTests(unittest.TestCase):
         fs.ensure_private_dir(self.root)
         self.assertTrue(self.protected)
 
+    def test_nested_directories_protected_before_population(self):
+        state = self.root / "state"
+        transactions = state / "transactions"
+        protected = set()
+
+        def describe(name, *args):
+            self.protected = Path(name) in protected
+            return self.win.get(name, *args)
+
+        def protect(name, *args):
+            path = Path(name)
+            self.assertEqual(list(path.iterdir()), [])
+            protected.add(path)
+            return self.win.set_acl(name, *args)
+
+        self.win.api.GetNamedSecurityInfoW.side_effect = describe
+        self.win.api.SetNamedSecurityInfoW.side_effect = protect
+        fs.ensure_private_dir(transactions)
+        fs.ensure_private_dir(state)
+        self.assertEqual(protected, {state, transactions})
+        self.assertEqual(self.win.changes, [(str(path), 0x80000004) for path in (state, transactions)])
+
     def test_b2_nonempty_mixed_ownership_never_propagates(self):
         children = {"mine": 1, "foreign": 99}
         for child in children:
@@ -1004,7 +1026,7 @@ class WindowsAclTests(unittest.TestCase):
         self.assertNotEqual(live.stat().st_ino, (self.root / "old").stat().st_ino)
 
     def test_b3_alias_missing_tail_and_long_identity(self):
-        short, long = self.root / "RUNNER~1", self.root / "RunnerAdmin"
+        short, long = self.root / "ALIAS1~1", self.root / "RunnerAdmin"
         long.mkdir()
 
         def expand(name, buffer, size):
@@ -1017,6 +1039,7 @@ class WindowsAclTests(unittest.TestCase):
             self.assertEqual(fs.canonical_no_link_path(short / "missing" / "tail"), expected)
             short.mkdir()
             self.system.lstat.side_effect = os.lstat
+            self.assertFalse(os.path.samefile(short, long))
             with self.assertRaises(ValueError):
                 fs.canonical_no_link_path(short / "missing" / "tail")
 
@@ -1208,19 +1231,21 @@ class SessionTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.unverified(), [])
 
     def test_timezone_sources_and_fallback(self):
-        with patch.dict(os.environ, TZ=":Europe/Paris"):
-            self.assertEqual(common.default_iana_timezone(), "Europe/Paris")
+        system = Mock(getenv=os.getenv)
+        system.name = "posix"
         with (
-            patch.object(common, "os", Mock(name="system", getenv=os.getenv)) as system,
-            patch.object(Path, "resolve", return_value=Path("/usr/share/zoneinfo/Asia/Shanghai")),
+            patch.object(common, "os", system),
+            patch.object(Path, "is_dir", return_value=False),
+            patch.object(Path, "resolve", return_value=PurePosixPath("/usr/share/zoneinfo/Asia/Shanghai")) as resolve,
+            patch.object(Path, "read_text", return_value="PST") as timezone,
         ):
-            system.name = "posix"
+            with patch.dict(os.environ, TZ=":Europe/Paris"):
+                self.assertEqual(common.default_iana_timezone(), "Europe/Paris")
+            resolve.assert_not_called()
             with patch.dict(os.environ, TZ="CST"):
                 self.assertEqual(common.default_iana_timezone(), "Asia/Shanghai")
-        with (
-            patch.object(Path, "resolve", side_effect=OSError),
-            patch.object(Path, "read_text", return_value="PST"),
-        ):
+            timezone.assert_not_called()
+            resolve.side_effect = OSError
             for name in ("", "CST", "China Standard Time", "Fake/Zone", "../x"):
                 with patch.dict(os.environ, TZ=name):
                     self.assertEqual(common.default_iana_timezone(), "UTC")
@@ -1305,6 +1330,26 @@ time.sleep(30)
         (child / "entry").touch()
         self.assertEqual(fs.ensure_private_dir(child), child)
 
+    def test_nested_directories_leave_parent_acl_intact(self):
+        parent = self.root / "external"
+        parent.mkdir()
+
+        def parent_acl():
+            return subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "(Get-Acl -LiteralPath .).Sddl"], cwd=parent, timeout=15
+            ).strip()
+
+        before = parent_acl()
+        self.assertTrue(before)
+        state = parent / "state"
+        transactions = state / "transactions"
+        fs.ensure_private_dir(transactions)
+        for path in (state, transactions):
+            fs.verify_private_owner_acl(path, require_protected=True)
+        self.assertEqual(fs.ensure_private_dir(state), state)
+        self.assertEqual(parent_acl(), before)
+
     def test_dos_alias_and_long_identity(self):
         path = self.root / "Long Directory For Short Names"
         path.mkdir()
@@ -1312,9 +1357,10 @@ time.sleep(30)
         short_name.argtypes = [c.c_wchar_p, c.c_wchar_p, c.c_uint32]
         buffer = c.create_unicode_buffer(32768)
         size = short_name(str(path), buffer, len(buffer))
+        self.assertGreater(size, 0)
         self.assertLess(size, len(buffer))
         # On volumes without aliases GetShortPathNameW may return the long name.
-        alias = Path(buffer.value) if size else path
+        alias = Path(buffer.value)
         expanded, prefix, long_path, original = fs._windows_long_path(alias)
         self.assertEqual((expanded, long_path), (path, path))
         self.assertTrue(os.path.samestat(original, os.lstat(prefix)))
@@ -1327,23 +1373,29 @@ time.sleep(30)
         target.write_bytes(b"X")
         replace = os.replace
         attempts = []
+        errors = []
         sleep = time.sleep
 
         def contend(source, destination):
             if not attempts:
                 # Hold the staged file exclusively after the writer closes it.
                 with mock_orca.exclusive_handle(source):
-                    with self.assertRaises(OSError) as busy:
-                        Path(source).read_bytes()
-                    self.assertEqual(busy.exception.winerror, 32)
                     attempts.append(source)
-                    return replace(source, destination)
+                    try:
+                        return replace(source, destination)
+                    except OSError as exc:
+                        errors.append(exc.winerror)
+                        self.assertIn(exc.winerror, (5, 32, 33))
+                        raise
             attempts.append(source)
             return replace(source, destination)
 
         with patch.object(os, "replace", contend), patch.object(fs.time, "sleep", wraps=sleep) as backoff:
             fs.atomic_write_bytes(target, b"Y")
         self.assertEqual(len(attempts), 2)
+        self.assertEqual(errors, [32])
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertFalse(Path(attempts[0]).exists())
         backoff.assert_called_once_with(0.05)
         self.assertEqual(target.read_bytes(), b"Y")
 

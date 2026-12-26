@@ -687,6 +687,7 @@ class GovernanceRecoveryTests(unittest.TestCase):
             self.assertEqual(c.pipe.writes, 1)
         else:
             if kind != "absent":
+                fs.ensure_private_dir(c.conf.parent)
                 write(c.conf, c.config)
             write(c.soul, document("old"))
             if kind == "soul":
@@ -932,6 +933,7 @@ class CleanupRetryTests(unittest.TestCase):
         c = GovernanceTests()
         c.setUp()
         self.addCleanup(c.doCleanups)
+        fs.ensure_private_dir(c.conf.parent)
         write(c.conf, c.config)
         write(c.soul, document("old"))
         return c
@@ -1057,20 +1059,24 @@ class WindowsGovernanceTests(unittest.TestCase):
             target = Path(directory) / "live"
             source.write_bytes(b"Y")
             attempts = []
+            errors = []
 
             def move():
                 attempts.append(source)
                 if len(attempts) == 1:
                     with mock_orca.exclusive_handle(source):
-                        with self.assertRaises(OSError) as busy:
-                            source.read_bytes()
-                        self.assertEqual(busy.exception.winerror, 32)
-                        helper.move(source, target)
+                        try:
+                            helper.move(source, target)
+                        except OSError as exc:
+                            errors.append(exc.winerror)
+                            self.assertIn(exc.winerror, (5, 32, 33))
+                            raise
                 else:
                     helper.move(source, target)
 
             with patch.object(helper.time, "sleep", wraps=helper.time.sleep) as backoff:
                 helper.retry(move)
+            self.assertEqual(errors, [32])
             backoff.assert_called_once_with(0.5)
             self.assertEqual(len(attempts), 2)
             self.assertEqual(target.read_bytes(), b"Y")
