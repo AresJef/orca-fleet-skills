@@ -11,6 +11,7 @@ OPS, GOV, BACKUP = "orca-fleet-ops", "orca-bot-governance", "orca-bot-backup"
 FS, REMOTE = "_fleet_fs.py", "_orca_remote.py"
 BASE = ("_fleet_common.py", REMOTE)
 COPIES = {OPS: (*BASE, FS, "_rt06.py"), GOV: BASE, BACKUP: (*BASE, "_rt06.py")}
+MANAGED = {name.casefold() for names in COPIES.values() for name in names}
 DOCS = {OPS: "setup-wizard.md", GOV: "setup-and-config.md", BACKUP: "setup-and-schedule.md"}
 FULL, FRONT, CLI, DOC = "FLEET_FS_FULL", "FLEET_FS_FRONT", "ORCA_CLI_MIN", "FIRST_RUN_MD"
 EMBEDS = {GOV: {"_target_ops.py": (FULL,), "_replace_self.py": (FRONT,)},
@@ -87,19 +88,24 @@ def embedded(root, path, keys, data):
 
 def inspect(root, pkg, skip_docs, changes, errors):
     package = root / "skills" / pkg
-    folder = package / "scripts/_shared"
+    scripts = package / "scripts"
+    folder = scripts / "_shared"
     guard(folder)
     names = (*COPIES[pkg], "__init__.py")
     targets = {folder / name: () for name in names}
-    pending = [folder] if folder.exists() else []
+    pending = [scripts] if scripts.exists() else []
     while pending:
         for item in pending.pop().iterdir():
             guard(item)
             if item.is_dir():
                 pending.append(item)
-            elif item.suffix.lower() == ".py" and (item.parent != folder or item.name not in names):
-                errors.append(f"Unexpected shared entry: {item}")
-    targets.update({folder.parent / file: keys for file, keys in EMBEDS.get(pkg, {}).items()})
+            elif item.suffix.lower() == ".py":
+                parts = item.relative_to(scripts).parts
+                if parts[0] == "_shared" and len(parts) == 2 and item.name in names:
+                    continue
+                if parts[0].casefold() == "_shared" or item.name.casefold() in MANAGED:
+                    errors.append(f"Unexpected shared entry: {item}")
+    targets.update({scripts / file: keys for file, keys in EMBEDS.get(pkg, {}).items()})
     if not skip_docs:
         targets[package / "references" / DOCS[pkg]] = (DOC,)
     for path, keys in targets.items():
@@ -140,9 +146,13 @@ def main():
         diff = difflib.unified_diff((actual or b"").decode(errors="replace").splitlines(),
                                     expected.decode(errors="replace").splitlines(),
                                     "actual", "expected", lineterm="")
+        lines = list(islice(diff, 40))
+        if actual is not None and not lines:
+            lines = ["Line endings or final newline differ." if actual.splitlines() == expected.splitlines()
+                     else "Raw bytes differ despite identical decoded text."]
         reports.append(dict(path=str(path), expected=sha256(expected).hexdigest(),
                             actual="missing" if actual is None else sha256(actual).hexdigest(),
-                            diff=list(islice(diff, 40))))
+                            diff=lines))
         if write:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)

@@ -158,6 +158,39 @@ class SyncTests(TemporaryCase):
             self.assertIn(str(extra), self.cli("--check", code=1))
             extra.unlink()
 
+    def test_managed_names_across_script_trees(self):
+        self.cli("--sync")
+        business = self.gov / "_obg/actions.py"
+        business.parent.mkdir()
+        business.write_bytes(b"# business logic\n")
+        (self.ops / "patrol.py").touch()
+        self.cli("--check")
+        for path in (self.gov / "_rt06.py", self.gov / "_obg/_rt06.py",
+                     self.gov / "_fleet_fs.py", self.backup / "_fleet_fs.py",
+                     self.gov / "_shared/_rt06.py", self.ops / "_FLEET_COMMON.PY",
+                     self.backup / "_obb/_Orca_Remote.py", self.gov / "_obg/deep/_Fleet_FS.Py"):
+            with self.subTest(path=path):
+                path.parent.mkdir(exist_ok=True)
+                shutil.copyfile(self.root / "shared" / path.name.lower(), path)
+                before = {file: file.stat().st_mtime_ns for file in self.root.rglob("*")}
+                report = json.loads(self.cli("--check", "--json", code=1))
+                self.assertEqual(report["errors"], [f"Unexpected shared entry: {path}"])
+                self.assertEqual(before, {file: file.stat().st_mtime_ns for file in self.root.rglob("*")})
+                self.cli("--check", "--pkg", GOV if self.ops in path.parents else OPS)
+                path.unlink()
+        self.cli("--check")
+        link = business.parent / "linked"
+        link.symlink_to(self.ops, target_is_directory=True)
+        self.assertIn(str(link), self.cli("--check", "--pkg", GOV, code=1))
+
+    def test_line_endings_only(self):
+        self.cli("--sync")
+        original = self.copy.read_bytes()
+        for data in (original[:-1], original.replace(b"\n", b"\r\n")):
+            self.copy.write_bytes(data)
+            report = json.loads(self.cli("--check", "--json", code=1))
+            self.assertEqual(report["changes"][0]["diff"], ["Line endings or final newline differ."])
+
     def test_markers_and_lf(self):
         self.cli("--sync")
         original = self.restore.read_bytes()
@@ -450,6 +483,15 @@ class CommonTests(TemporaryCase):
 
 
 class RemoteTests(TemporaryCase):
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX shim")
+    def test_shim_with_spaces(self):
+        executable = self.root / "python with 'spaces'"
+        executable.symlink_to(sys.executable)
+        with patch.object(sys, "executable", str(executable)):
+            self.configure()
+        self.assertEqual(remote.select_host_worktree("remote host"), "id:here")
+        self.assertIn("remote host", self.state()["calls"][0]["args"])
+
     def test_discovery_routing_and_resolution(self):
         with patch.dict(os.environ, {key: "test" for key in remote.INHERITED_ROUTING_ENV_VARS}):
             hosts = remote.discover_hosts()
@@ -682,7 +724,7 @@ class ScheduleTests(TemporaryCase):
         self.assertEqual(rt.inspect_schedules(remote.run_orca_routed)[0]["decoded"], self.plan)
         self.configure()
         command = rt.build_rt06_wrapper(**dict(self.plan, expected_mode="bot"))
-        result = self.schedule(command=command, bot="Chief", bot_id="bot", provider=None,
+        result = self.schedule(command=command, bot="fixture-bot", bot_id="bot", provider=None,
                                workspace=None, enable_after_verify=True)
         self.assertEqual(result["status"], "enabled_verified")
         self.assertEqual(self.actions(), ["create", "show", "edit", "show"])

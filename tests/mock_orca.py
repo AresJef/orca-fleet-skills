@@ -7,6 +7,7 @@ a replacement result, a shallow result patch, or persistent automation changes
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 import time
@@ -23,7 +24,7 @@ def scenario():
         bots=[dict(id="bot", hostId="local"), dict(id="proxy", client={}),
               dict(id="other", server={}), dict(id="away", hostId="remote")],
         worktrees=[dict(id="away", hostId="remote"), dict(id="here", hostId="local")],
-        bot_ids={"Chief": "bot"}, targets={}, orphanCount=0, truncated=False)
+        bot_ids={"fixture-bot": "bot"}, targets={}, orphanCount=0, truncated=False)
 
 
 def install(path, state=None):
@@ -35,7 +36,8 @@ def install(path, state=None):
     if os.name == "nt":
         body = f'@"{sys.executable}" -I -B "{script}" %*\n'
     else:
-        body = f'#!{sys.executable} -I\nimport runpy\nrunpy.run_path({str(script)!r}, run_name="__main__")\n'
+        command = shlex.join([sys.executable, "-I", "-B", str(script)])
+        body = f'#!/bin/sh\nexec {command} "$@"\n'
     shim.write_bytes(body.encode())
     shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
     return {"ORCA_CLI_COMMAND": str(shim), "MOCK_ORCA_STATE": str(path)}
