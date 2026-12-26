@@ -444,36 +444,71 @@ def schedule(ctx, args, plan, config, pending):
                         existing_id=existing and existing["id"], reconcile=sorted(r["tx_id"] for r in pending),
                         discovered_hosts=sorted(hosts), recovery_note="Check the automation ID before retrying.")
 
+    def resume(identifier):
+        errors = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+        owner_keys = ("bot", "agentId", "workspaceMode", "workspaceId", "projectId",
+                      "executionTargetType", "executionTargetId")
+        # Inventory already matched expected. A renamed plan still resumes the original name.
+        fields = dict(expected, name=existing.get("name"))
+
+        def run(action, *flags):
+            return remote.run_orca_routed(["automations", action, identifier, *flags], environment="local")
+
+        def read():
+            result = run("show")
+            return result.get("automation") if isinstance(result, dict) else None
+
+        def same_source(row):
+            return (isinstance(row, dict) and row.get("id") == identifier
+                    and isinstance(row.get("precheck"), dict) and row["precheck"].get("command") == command
+                    and all(row.get(key) == existing.get(key) for key in owner_keys))
+
+        def verified(row, target_enabled):
+            return (same_source(row) and row.get("enabled") is target_enabled
+                    and all(row.get(key) == value for key, value in fields.items()))
+
+        try:
+            before = read()
+        except errors:
+            return "outcome_unknown"
+        if not verified(before, False):
+            return "outcome_unknown"
+        try:
+            run("edit", "--enabled")
+        except errors:
+            # A lost edit receipt does not establish whether the change took effect.
+            pass
+        for attempt in range(2):
+            try:
+                current = read()
+            except errors:
+                continue
+            if not same_source(current):
+                return "outcome_unknown"
+            if attempt == 0 and verified(current, True):
+                return "enabled_verified"
+            # The second read only checks ownership before attempting to stop.
+            break
+        try:
+            run("edit", "--disabled")
+        except errors:
+            pass
+        try:
+            final = read()
+        except errors:
+            return "outcome_unknown"
+        if same_source(final) and final.get("enabled") is False:
+            return "disabled_reverted"
+        return "outcome_unknown"
+
     def apply_schedule():
         if existing:
             identifier = existing["id"]
-            enabled = existing["enabled"]
-            if not enabled and args.enable_after_verify:
-                def run(action, *flags):
-                    return remote.run_orca_routed(["automations", action, identifier, *flags])
-
-                def check():
-                    current = run("show")["automation"]
-                    if dict(current, enabled=enabled) != existing or type(current["enabled"]) is not bool:
-                        raise tx.RecoveryRequired("Automation changed during resume")
-                    return current["enabled"]
-
-                if check():
-                    raise tx.RecoveryRequired("Automation already changed")
-                try:
-                    run("edit", "--enabled")
-                except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
-                    pass
-                try:
-                    enabled = check()
-                except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
-                    if isinstance(exc, tx.RecoveryRequired):
-                        raise
-                    run("edit", "--disabled")
-                    enabled = check()
-                if not enabled:
-                    return 1, dict(status="disabled_reverted", schedule=dict(id=identifier))
-            receipt = dict(id=identifier, status="enabled_verified" if enabled else "disabled_verified")
+            if not existing["enabled"] and args.enable_after_verify:
+                status = resume(identifier)
+            else:
+                status = "enabled_verified" if existing["enabled"] else "disabled_verified"
+            receipt = dict(id=identifier, status=status)
         else:
             receipt = _rt06.create_and_verify_schedule(remote.run_orca_routed, spec=SPEC, command=command, **options)
         outcome = receipt["status"]
