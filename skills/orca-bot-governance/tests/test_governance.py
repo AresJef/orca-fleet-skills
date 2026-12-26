@@ -1,0 +1,522 @@
+"""Manual governance regression tests with isolated local and remote homes."""
+import base64
+from contextlib import nullcontext
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+PACKAGE = Path(__file__).resolve().parents[1]
+SCRIPTS = PACKAGE / "scripts"
+PYTHON = [sys.executable, "-I", "-B", "-S", "-O"]
+sys.path.insert(0, str(SCRIPTS))
+try:
+    import gov
+    import _target_ops as fs
+    import _replace_self as helper
+    from _obg import _sources as sources
+finally:
+    sys.path.pop(0)
+
+
+def environment(home):
+    return dict(HOME=str(home), USERPROFILE=str(home), TMPDIR=str(home), TMP=str(home),
+                TEMP=str(home), APPDATA=str(home / "cfg"), LOCALAPPDATA=str(home / "state"),
+                XDG_CONFIG_HOME=str(home / "cfg"), XDG_STATE_HOME=str(home / "state"),
+                ORCA_CLI_COMMAND=str(home / "missing"), GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_GLOBAL=os.devnull)
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = value if isinstance(value, str) else json.dumps(value)
+    path.write_bytes(text.encode())
+
+
+def document(version, overlay="private"):
+    return (f"<!-- OVERLAY:START template=base -->\n{overlay}\n<!-- OVERLAY:END -->\n"
+            f"<!-- BASE:START -->\n{version}\n<!-- BASE:END -->\n"
+            f"<!-- NOTES:START profile=custom -->\n{version}\n<!-- NOTES:END -->\n")
+
+
+def approve(command, plan):
+    return gov.main([*command.split(), "--apply", "--plan-file", plan["plan_file"]])
+
+
+class Remote:
+    def __init__(self, home):
+        self.home = home
+        self.before = self.lost = False
+        self.writes = 0
+        self.queries = []
+
+    def call(self, data):
+        message = json.loads(zlib.decompress(base64.b64decode(json.loads(data)["compressed"])))
+        writing = message["op"] == "apply"
+        if writing and self.before:
+            raise TimeoutError("before dispatch")
+        response = subprocess.check_output(
+            [*PYTHON, SCRIPTS / "_target_ops.py"], input=data, timeout=30,
+            env=dict(os.environ, **environment(self.home)))
+        if writing:
+            self.writes += 1
+            if self.lost:
+                raise TimeoutError("lost reply")
+        return response
+
+    def tx_status(self, tx):
+        self.queries.append(tx)
+        if self.lost:
+            raise TimeoutError("lost status")
+        return json.loads(self.call(sources.pack(dict(op="tx_status", tx_id=tx))))
+
+
+class GovernanceTests(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.home = home = Path(sandbox.name).resolve()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ORCA_", "GIT_", "XDG_"))}
+        env.update(environment(home))
+        self.start(patch.dict(os.environ, env, clear=True))
+        self.conf = home / "cfg" / PACKAGE.name / "config.json"
+        self.state = home / "state" / PACKAGE.name
+        self.bot = home / ".orca/bots/alpha"
+        self.soul = self.bot / "SOUL.md"
+        self.live = self.bot / "skills/tool"
+        self.source = home / "tool"
+        self.templates = home / "templates"
+        self.base = self.templates / "base.md"
+        write(self.bot / "bot.json", dict(id="alpha"))
+        write(self.source / "SKILL.md", "Y")
+        write(self.live / "SKILL.md", "X")
+        self.sections = ["OVERLAY", "BASE", "NOTES"]
+        self.registry(self.sections)
+        write(self.base, document("new", "public"))
+        self.config = dict(skillSources=[dict(type="local", path=str(self.source), id="local")],
+                           templateSources=[dict(type="local", path=str(self.templates), id="src")])
+
+    def start(self, patcher):
+        result = patcher.start()
+        self.addCleanup(patcher.stop)
+        return result
+
+    def registry(self, sections):
+        write(self.templates / "registry.json", dict(schemaVersion=1, templates={
+            "base": dict(output="base.md", sections=sections)}))
+
+    def cli(self, command, *extra, data=None, fail=False, script=SCRIPTS / "gov.py"):
+        proc = subprocess.run([*PYTHON, script, *command.split(), *extra], cwd=self.home,
+                              input=json.dumps(data) if data is not None else "",
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode != 0, fail, (command, proc.stdout, proc.stderr))
+        return json.loads(proc.stdout) if proc.stdout else {}
+
+    def apply(self, command, plan, **options):
+        return self.cli(command, "--apply", "--plan-file", plan["plan_file"], **options)
+
+    def commit(self, command, args):
+        plan = self.cli(command + " " + args)
+        return self.apply(command, plan)
+
+    def health(self, expected):
+        row = self.cli("setup scan --local-only")
+        self.assertEqual(set(row), set("package install_mode config_path config_state blocked_reason "
+                                       "os_platform host_timezone orca_available current_worktree "
+                                       "existing_workspaces installed_providers".split()))
+        self.assertEqual(row["config_state"], expected)
+        self.assertEqual(bool(row["blocked_reason"]), expected == "blocked")
+
+    def test_config_plan_and_rescue_with_corrupt_overlay(self):
+        self.health("absent")
+        survey = dict(hosts=[dict(id="local", kind="local")])
+        self.assertEqual(self.cli("setup scan --survey-stdin", data=survey)["survey"], survey)
+        self.cli("setup scan --survey-stdin", data=dict(bots=[]), fail=True)
+        plan = self.cli("config apply --patch-stdin", data=self.config)
+        self.assertFalse(self.conf.exists())
+        self.assertTrue(Path(plan["plan_file"]).is_file())
+        for flags in [("--patch-stdin",), ("--bot", "alpha")]:
+            self.cli("config apply --apply --plan-file", plan["plan_file"], *flags, data={}, fail=True)
+            self.assertFalse(self.conf.exists())
+        tx = self.apply("config apply", plan)["completed"][0]["tx_id"]
+        self.health("ready")
+        overlay = self.conf.with_name("overrides.json")
+        write(overlay, "{")
+        self.health("blocked")
+        self.assertEqual(self.commit("rollback", tx)["status"], "verified")
+        self.assertFalse(self.conf.exists())
+        self.assertEqual(self.commit("cleanup-backups", tx)["status"], "verified")
+        self.assertEqual(overlay.read_bytes(), b"{")
+
+    def test_manual_only(self):
+        self.assertFalse(list(PACKAGE.rglob("_rt06.py")))
+        for command in ("schedule", "schedule-apply", "precheck"):
+            self.cli(command, fail=True)
+
+    def test_soul_tag_adopt_sync_and_overlay_boundary(self):
+        write(self.conf, self.config)
+        self.cli("soul validate")
+        self.commit("soul adopt", "--bot alpha")
+        self.assertEqual(self.cli("soul check --bot alpha")["status"], "checked")
+        write(self.soul, document("old").replace(" template=base", ""))
+        self.commit("soul tag", "--bot alpha --template base")
+        self.assertEqual(self.soul.read_bytes(), document("old").encode())
+        self.commit("soul sync", "--bot alpha")
+        self.assertEqual(self.soul.read_bytes(), document("old").replace("old", "new", 1).encode())
+        self.commit("soul sync", "--bot alpha --sections NOTES --include-custom")
+        self.assertEqual(self.soul.read_bytes(), document("new").encode())
+        self.cli("soul sync --bot alpha --sections OVERLAY", fail=True)
+        self.registry(["BASE", "OVERLAY", "NOTES"])
+        for path, version in [(self.base, "next"), (self.soul, "old")]:
+            parts = document(version).split("<!-- ")
+            write(path, "".join("<!-- " + parts[i] for i in (3, 4, 1, 2, 5, 6)))
+        before = self.soul.read_bytes()
+        self.cli("soul sync --bot alpha", fail=True)
+        self.assertEqual(self.soul.read_bytes(), before)
+
+    def test_duplicate_template_and_minimum_version(self):
+        duplicate = dict(self.config["templateSources"][0], id="second")
+        write(self.conf, dict(self.config, templateSources=self.config["templateSources"] + [duplicate]))
+        self.cli("soul validate", fail=True)
+        tool = self.home / ("sampletool.cmd" if os.name == "nt" else "sampletool")
+        write(tool, ("@echo" if os.name == "nt" else "#!/bin/sh\necho") + " v2.3.4\n")
+        if os.name == "posix":
+            tool.chmod(0o755)
+        os.environ["PATH"] = str(self.home) + os.pathsep + os.environ["PATH"]
+        write(self.conf, dict(self.config, minCliVersions={"sampletool": "2.4.0"}))
+        self.cli("soul adopt --bot alpha", fail=True)
+        write(self.conf, dict(self.config, minCliVersions={"sampletool": "2.3.3"}))
+        self.commit("soul adopt", "--bot alpha")
+        self.assertTrue(self.soul.exists())
+
+    def test_references_in_both_rollback_directions(self):
+        write(self.conf, self.config)
+        write(self.live / "task.py/child", "directory")
+        write(self.live / "a", "old")
+        for name in ("task.py", "a", "b"):
+            write(self.source / name, "script")
+            if os.name == "posix":
+                (self.source / name).chmod(0o755)
+        for reference in (r"skills\tool\task.py", 'exec_files: ["skills/tool/a", "skills/tool/b"]'):
+            write(self.base, document(reference))
+            self.cli("soul adopt --bot alpha", fail=True)
+        sentinel = self.home / ".agents/skills/tool/SKILL.md"
+        write(sentinel, "global")
+        result = self.commit("skills sync", "--bot alpha --allow-two-step-swap")["completed"][0]
+        self.assertTrue(result["global_untouched"])
+        self.commit("soul adopt", "--bot alpha")
+        self.cli("skills uninstall --bot alpha --skill tool", fail=True)
+        self.cli("rollback", result["tx_id"], fail=True)
+        (self.source / "b").unlink()
+        self.cli("skills sync --bot alpha --allow-two-step-swap", fail=True)
+        write(self.base, document("no refs"))
+        soul_tx = self.commit("soul sync", "--bot alpha --include-custom")["completed"][0]["tx_id"]
+        self.commit("rollback", result["tx_id"])
+        self.cli("rollback", soul_tx, fail=True)
+        self.commit("skills uninstall", "--bot alpha --skill tool")
+        self.assertFalse(self.live.exists())
+        self.assertEqual(sentinel.read_bytes(), b"global")
+        write(self.conf, "{")
+        self.health("blocked")
+        self.assertEqual(self.commit("cleanup-backups", result["tx_id"])["status"], "verified")
+
+    def test_github_archive_eviction_and_offline_manifest(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            archive.add(self.source, arcname="repo/tool")
+        github = dict(type="github", id="fixture", repo="example/repo", ref="a" * 40)
+        write(self.conf, dict(skillSources=[github]))
+        cache = self.state / "cache"
+        with patch.object(sources, "fetch", return_value=dict(data=buffer.getvalue())) as fetch:
+            self.assertEqual(gov.main("skills check --bot alpha".split())["status"], "checked")
+            first = next((cache / "archives").iterdir())
+            os.utime(first, (1, 1))
+            for index in range(9):
+                source = dict(github, ref=f"{index:040x}")
+                reader = sources.Sources(self.state)
+                reader.tree(source)
+                reader.tree(source)
+            self.assertEqual(len(list((cache / "archives").iterdir())), 8)
+            self.assertFalse(first.exists())
+            self.assertEqual(len(list((cache / "manifests").iterdir())), 10)
+            with patch.object(sources, "unpack_archive", side_effect=AssertionError):
+                self.assertEqual(gov.main("skills check --bot alpha".split())["status"], "checked")
+            self.assertEqual(fetch.call_count, 10)
+
+    def test_git_batch_size_independent_of_tree_size(self):
+        for index in range(32):
+            write(self.source / f"file-{index}", str(index))
+        for args in (["init"], ["add", "."], ["-c", "user.name=Fixture", "-c",
+                     "user.email=fixture@example.invalid", "commit", "-m", "fixture"]):
+            subprocess.run(["git", "-C", self.source, *args], check=True, capture_output=True)
+        with patch.object(subprocess, "run", wraps=subprocess.run) as runner:
+            files, _, revision = sources.git_tree(dict(path=str(self.source)))
+        self.assertEqual(runner.call_count, 4)
+        self.assertEqual(len(files), 33)
+        self.assertRegex(revision, "^[a-f0-9]{40}$")
+        write(self.conf, dict(skillSources=[dict(type="git", id="git", path=str(self.source))]))
+        self.assertEqual(self.cli("skills check --bot alpha")["status"], "checked")
+
+    def test_canary_stops_on_drift_then_expands_in_two_waves(self):
+        write(self.conf, self.config)
+        beta = self.bot.parent / "beta"
+        write(beta / "bot.json", dict(id="beta"))
+        for folder in (self.bot, beta):
+            write(folder / "SOUL.md", document("old"))
+        args = "rollout --bot alpha,beta --skill tool --allow-two-step-swap"
+        plan = self.cli(args)
+        write(self.soul, "drift")
+        self.assertEqual(self.apply("rollout", plan, fail=True)["status"], "stopped")
+        self.assertFalse((beta / "skills/tool").exists())
+        self.assertEqual((beta / "SOUL.md").read_bytes(), document("old").encode())
+        write(self.soul, document("old"))
+        wave = self.apply("rollout", self.cli(args))
+        self.assertEqual(wave["status"], "canary_verified")
+        self.assertFalse((beta / "skills/tool").exists())
+        self.assertEqual(self.apply("rollout", wave["remaining"])["status"], "verified")
+        self.assertEqual((beta / "skills/tool/SKILL.md").read_bytes(), b"Y")
+
+    def test_exec_files_checks_second_entry(self):
+        write(self.live / "a", "first")
+        write(self.live / "b", "second")
+        ref = b'exec_files: ["skills/tool/a",\n "skills/tool/b"]'
+        if os.name == "posix":
+            (self.live / "a").chmod(0o755)
+            (self.live / "b").chmod(0o600)
+        else:
+            (self.live / "b").unlink()
+        with self.assertRaisesRegex(ValueError, "R04 missing .*: b"):
+            fs.check_references(self.bot, ref, {})
+
+    def test_interrupted_swap_and_pending_lock(self):
+        write(self.conf, self.config)
+        plan = self.cli("skills sync --bot alpha --allow-two-step-swap")
+        tx = plan["targets"][0]["tx_id"]
+        driver = """
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+import gov
+import _target_ops as fs
+fs.exchange = lambda left, right: False
+move = fs.move
+
+
+def interrupt(source, target):
+    move(source, target)
+    os._exit(73)
+
+
+fs.move = interrupt
+gov.main(["skills", "sync", "--apply", "--plan-file", sys.argv[2]])
+"""
+        proc = subprocess.run([*PYTHON, "-c", driver, SCRIPTS, plan["plan_file"]], timeout=30)
+        self.assertEqual(proc.returncode, 73)
+        self.health("blocked")
+        pending = fs.KernelFileLock("bot", self.bot).path.with_suffix(".pending.json")
+        self.assertRegex(pending.name, r"^bot_[0-9a-f]{16}\.pending\.json$")
+        self.assertEqual(fs.read_json(pending)["tx_id"], tx)
+        with self.assertRaises(fs.BotPendingIntentError):
+            fs.acquire_bot_lock(self.bot)
+        write(self.live / "SKILL.md", "Z")
+        self.cli("rollback", tx, fail=True)
+        self.assertEqual((self.live / "SKILL.md").read_bytes(), b"Z")
+        shutil.rmtree(self.live)
+        self.assertEqual(self.commit("rollback", tx)["status"], "verified")
+        self.assertEqual((self.live / "SKILL.md").read_bytes(), b"X")
+        self.assertFalse(pending.exists())
+        self.health("ready")
+
+    def test_transient_sharing_violation(self):
+        busy = OSError("busy")
+        busy.winerror = 32
+        with patch.object(helper.time, "sleep") as sleep:
+            from unittest.mock import Mock
+            action = Mock(side_effect=[busy, busy, busy, busy, busy, None])
+            helper.retry(action)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1, 2, 4, 8])
+            self.assertEqual(action.call_count, 6)
+
+    def self_update(self, fault, optimized):
+        live = self.bot / "skills" / PACKAGE.name
+        new = self.home / PACKAGE.name
+        shutil.copytree(PACKAGE, live)
+        trace = self.home / "phases"
+        entry = live / "scripts/gov.py"
+        hook = f"""    with open({str(trace)!r}, 'a') as log:
+        print(sys.argv[-1], sys.flags.optimize, Path(__file__).resolve(), file=log)
+"""
+        write(entry, entry.read_text(encoding="utf-8").replace("    hashes = manifest", hook + "    hashes = manifest"))
+        if optimized:
+            runner = live / "scripts/_replace_self.py"
+            write(runner, runner.read_text(encoding="utf-8").replace('"-S", script', '"-S", "-O", script'))
+        shutil.copytree(live, new)
+        write(new / "SKILL.md", "updated")
+        if fault == "syntax":
+            write(new / "scripts/_obg/_sources.py", "broken(")
+        elif fault:
+            entry = new / "scripts/gov.py"
+            injection = "    if phase == 'post':\n"
+            if fault == "third":
+                injection += "        (root / 'SKILL.md').write_bytes(b'Z')\n"
+            injection += "        raise ValueError('injected failure')\n"
+            write(entry, entry.read_text(encoding="utf-8").replace(
+                "    hashes = manifest", injection + "    hashes = manifest"))
+        write(self.bot / "config" / PACKAGE.name / "config.json",
+              dict(skillSources=[dict(type="local", path=str(new), id="new")]))
+        original = fs.package_at(live)
+        script = live / "scripts/gov.py"
+        plan = self.cli("skills sync --target-self", script=script)
+        tx = plan["targets"][0]["tx_id"]
+        self.apply("skills sync", plan, fail=fault == "third", script=script)
+        manifest = fs.load_manifest(tx)
+        self.assertEqual(fs.read_json(fs.ledger_path(manifest)), manifest)
+        self.assertFalse((fs.tx_root(tx) / "replace.py").exists())
+        pending = fs.KernelFileLock("bot", self.bot).path.with_suffix(".pending.json")
+        self.assertEqual(pending.exists(), fault == "third")
+        phases = ["pre", "post"]
+        if fault == "third":
+            phases.append("rollback_check")
+            self.assertEqual(manifest["decision"], "prepared")
+            self.assertEqual((live / "SKILL.md").read_bytes(), b"Z")
+        elif fault:
+            phases.extend(["rollback_check", "rollback_verify", "rolled_back"])
+            self.assertEqual(manifest["decision"], "rolled_back")
+            self.assertEqual(fs.package_at(live), original)
+        else:
+            phases.append("committed")
+            self.assertEqual(manifest["decision"], "committed")
+            self.assertEqual(fs.package_at(live), fs.package_at(new))
+            self.assertFalse(Path(manifest["new_path"]).parent.exists())
+        expected = []
+        for phase in phases:
+            root = Path(manifest["old_path"]) if phase == "rollback_check" else live
+            expected.append(f"{phase} {int(optimized)} {root / 'scripts/gov.py'}")
+        self.assertEqual(trace.read_text().splitlines(), expected)
+
+    def test_self_commit(self):
+        self.self_update(None, False)
+
+    def test_self_commit_optimized(self):
+        self.self_update(None, True)
+
+    def test_self_syntax_rollback(self):
+        self.self_update("syntax", False)
+
+    def test_self_post_rollback_optimized(self):
+        self.self_update("post", True)
+
+    def test_self_preserves_third_value(self):
+        self.self_update("third", False)
+
+    def remote_fixture(self):
+        home = self.home / "remote"
+        self.remote_bot = home / ".orca/bots/alpha"
+        write(self.remote_bot / "bot.json", dict(id="alpha"))
+        write(self.remote_bot / "SOUL.md", document("old"))
+        write(self.conf, dict(self.config, hosts=["away"]))
+        self.pipe = Remote(home)
+        self.start(patch.object(gov, "channel", side_effect=lambda *args: nullcontext(self.pipe)))
+        self.start(patch.object(gov, "target_list", return_value=[("away", "darwin", "alpha")]))
+
+    def sync_remote(self):
+        result = approve("soul sync", gov.main("soul sync --bot alpha".split()))
+        self.assertEqual(result["status"], "verified", result)
+        return result["completed"][0]["tx_id"]
+
+    def reconnect_cleanup(self, retired):
+        self.remote_fixture()
+        tx = self.sync_remote()
+        ledger = self.state / "tx" / (tx + ".json")
+        backup = self.pipe.home / "state" / PACKAGE.name / "backups" / tx
+        prior = fs.read_json(ledger)
+        if retired:
+            self.remote_bot.rename(self.pipe.home / "retired")
+            write(self.remote_bot / "bot.json", dict(id="alpha"))
+            write(self.remote_bot / "SOUL.md", "replacement")
+        else:
+            write(self.base, document("latest"))
+            latest = self.sync_remote()
+        live = (self.remote_bot / "SOUL.md").read_bytes()
+        command = ["cleanup-backups", tx]
+        plan = gov.main(command)
+        self.assertEqual(plan["targets"][0]["expected"]["offline"], retired)
+        count = self.pipe.writes
+        self.pipe.before = self.pipe.lost = True
+        self.assertEqual(approve("cleanup-backups", plan)["status"], "stopped")
+        self.assertTrue(fs.read_json(ledger)["remote_intent"])
+        self.assertEqual(self.pipe.writes, count)
+        self.assertTrue(backup.exists())
+        self.health("blocked")
+        self.pipe.before = self.pipe.lost = False
+        actual = self.pipe.tx_status(tx)
+        drift = dict(actual["manifest"], decision="rolled_back")
+        drift.pop("integrity")
+        drift["integrity"] = fs.digest(drift)
+        with patch.object(self.pipe, "tx_status", return_value=dict(actual, manifest=drift)):
+            with self.assertRaises(ValueError):
+                gov.main(command)
+        self.health("blocked")
+        retry = gov.main(command)
+        self.assertEqual(fs.read_json(ledger), prior)
+        self.assertEqual(self.pipe.writes, count)
+        self.health("ready")
+        self.assertEqual(approve("cleanup-backups", retry)["status"], "verified")
+        self.assertFalse(backup.exists())
+        self.assertFalse(ledger.exists())
+        self.assertEqual(self.pipe.writes, count + 1)
+        self.assertEqual((self.remote_bot / "SOUL.md").read_bytes(), live)
+        if not retired:
+            self.assertTrue((backup.parent / latest / "manifest.json").exists())
+        self.health("ready")
+
+    def test_remote_cleanup_history(self):
+        self.reconnect_cleanup(False)
+
+    def test_remote_cleanup_retired(self):
+        self.reconnect_cleanup(True)
+
+    def remote_third(self, rollback):
+        self.remote_fixture()
+        command = ["rollback", self.sync_remote()] if rollback else "soul sync --bot alpha".split()
+        plan = gov.main(command)
+        tx = plan["targets"][0]["tx_id"]
+        self.pipe.lost = True
+        self.assertEqual(approve("rollback" if rollback else "soul sync", plan)["status"], "stopped")
+        self.assertIn(tx, self.pipe.queries)
+        self.pipe.lost = False
+        write(self.remote_bot / "SOUL.md", "Z")
+        with self.assertRaisesRegex(ValueError, "^Remote third value$"):
+            gov.main(["rollback", tx])
+        self.health("blocked")
+        self.assertEqual((self.remote_bot / "SOUL.md").read_bytes(), b"Z")
+
+    def test_remote_sync_third(self):
+        self.remote_third(False)
+
+    def test_remote_rollback_third(self):
+        self.remote_third(True)
+
+    def test_github_ref_etag_and_archive_reuse(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            archive.add(self.source, arcname="repo/tool")
+        revision = "b" * 40
+        source = dict(type="github", repo="example/tool", ref="main")
+        replies = [dict(status=200, data=json.dumps({"sha": revision}).encode(), etag="fixture"),
+                   dict(data=buffer.getvalue()), dict(status=304)]
+        with patch.object(sources, "fetch", side_effect=replies) as fetch:
+            first = sources.Sources(self.state).tree(source)
+            second = sources.Sources(self.state).tree(source)
+            self.assertEqual(first, second)
+            self.assertEqual(first[2], revision)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(fetch.call_args.args[1], "fixture")
