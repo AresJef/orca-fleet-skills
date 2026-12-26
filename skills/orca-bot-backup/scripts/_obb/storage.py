@@ -72,6 +72,9 @@ def inspect(root, writer, pending=None):
                and re.fullmatch(r"(?:global|bot):[^\s]+", table["writer_identity"])
                and table["conflictSuffixes"] == list(fs.CONFLICT_SUFFIXES)
                and isinstance(table["hosts"], dict), "INVALID_STATUS")
+    # A published WAL can have one damaged archive. Defer that entry's
+    # validation to replay so other bots can still finish their own prune.
+    published = pending and pending.get("new_status") == table
     names = set()
     for slug, record in table["bots"].items():
         slug_ok(slug)
@@ -81,7 +84,8 @@ def inspect(root, writer, pending=None):
             path = snapshot_path(root, snap)
             fs.require(path.name not in names, "DUPLICATE_SNAPSHOT")
             names.add(path.name)
-            fs.ensure_single_hardlink(path)
+            if not published or slug not in pending["per_bot_commits"]:
+                fs.ensure_single_hardlink(path)
     slugs = set(table["bots"])
     if pending:
         for slug, entry in pending["per_bot_commits"].items():
@@ -240,7 +244,8 @@ def replay(root, wal, writer, alerts, batch=None):
     status = root / "status.json"
     old_hash = journal["original_sha"]
     new = journal.get("new_status")
-    if not new or compute_plan_sha256(current) != compute_plan_sha256(new):
+    published = new is not None and compute_plan_sha256(current) == compute_plan_sha256(new)
+    if not published:
         fs.require(fs.sha256_file(status) == old_hash, "WAL_TABLE_CHANGED")
         stage = stage_root(root, current, {entry["temporary"] for entry in commits.values()})
         new = dict(current, writer_identity=writer, bots=current["bots"].copy(), hosts=journal["hosts"])
@@ -283,12 +288,24 @@ def replay(root, wal, writer, alerts, batch=None):
                 alerts.append(dict(code="MIRROR_REPAIR_PENDING", slug=slug))
                 repairs_pending = True
         elif entry["mirror_synced"]:
-            fs.require(new["bots"][slug] == entry["record"], "WAL_MISMATCH")
+            try:
+                record = new["bots"][slug]
+                fs.require(compute_plan_sha256(record) == compute_plan_sha256(entry["record"]),
+                           "WAL_MISMATCH")
+                if published or batch is None:
+                    for retained in record["snapshots"]:
+                        verified(root, retained)
+            except (KeyError, OSError, ValueError):
+                alerts.append(dict(code="RETAINED_ARCHIVE_UNVERIFIED", slug=slug))
+                repairs_pending = True
+                continue
             for snap in entry["delete"]:
                 fs.require(snap in entry["previous"]["snapshots"]
                            and snap not in entry["record"]["snapshots"], "UNSAFE_PRUNE")
                 if snapshot_path(root, snap).exists():
                     verified(root, snap).unlink()
+        else:
+            raise ValueError("WAL_MISMATCH")
     if not repairs_pending:
         wal.unlink()
     return new

@@ -344,6 +344,33 @@ def sensitive(text):
     return False
 
 
+CREDENTIAL_KEY = re.compile(
+    r"(?:password|passwd|secret|api[_-]?key|access[_-]?key|token|credential)s?$", re.I)
+
+
+def scan_json(text):
+    # Inspect every pair before conversion to a dict, including duplicate keys.
+    def inspect_pairs(pairs):
+        for key, value in pairs:
+            if sensitive(key) or (CREDENTIAL_KEY.search(key) and value is not None and value != ""):
+                raise ValueError("SECRET_DETECTED")
+        return dict(pairs)
+
+    try:
+        value = json.loads(text.lstrip("\ufeff"), object_pairs_hook=inspect_pairs)
+    except json.JSONDecodeError:
+        return
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and sensitive(item):
+            raise ValueError("SECRET_DETECTED")
+
+
 def scan_bytes(rel_path, data, allowlist=()):
     if sensitive(rel_path):
         raise ValueError("SECRET_DETECTED")
@@ -358,6 +385,7 @@ def scan_bytes(rel_path, data, allowlist=()):
         if {"relPath": rel_path, "sha256": hashlib.sha256(data).hexdigest()} not in allowlist:
             raise ValueError("BINARY_FILE_BLOCKED") from None
         return
+    scan_json(text)
     if sensitive(text):
         raise ValueError("SECRET_DETECTED")
 

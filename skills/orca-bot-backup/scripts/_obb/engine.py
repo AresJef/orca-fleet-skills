@@ -37,6 +37,23 @@ def inventory():
     return providers, workspaces
 
 
+def check_orphan_wals(ctx):
+    roots = fs.validate_no_link_ancestors(ctx.state_dir / "roots")
+    try:
+        partitions = list(roots.iterdir())
+    except FileNotFoundError:
+        return
+    for folder in partitions:
+        fs.validate_no_link_ancestors(folder)
+        fs.require(re.fullmatch("[a-f0-9]{16}", folder.name) and folder.is_dir(),
+                   "UNKNOWN_STATE_PARTITION")
+        try:
+            os.lstat(folder / "pending-commit.json")
+        except FileNotFoundError:
+            continue
+        raise ValueError("PENDING_COMMIT")
+
+
 def discover(args):
     reason = None
     root_state = None
@@ -48,6 +65,7 @@ def discover(args):
         fs.validate_no_link_ancestors(location)
         if not os.path.lexists(location):
             config.validate(ctx, config.optional(ctx.config_dir / "overrides.json", {}), True)
+            check_orphan_wals(ctx)
             state = "absent"
         else:
             root = Path(config.views(ctx)["effective"]["backupRoot"])
@@ -84,6 +102,8 @@ def setup(ctx, args):
     views = config.views(ctx, patch)
     root = Path(views["effective"]["backupRoot"])
     old = config.views(ctx)["effective"] if views["original"] else None
+    if not old:
+        check_orphan_wals(ctx)
     before = config.boundary(ctx, Path(old["backupRoot"])) if old else None
     after = config.boundary(ctx, root)
     changed = common.compute_scope_boundary_changed(before, after)
@@ -99,8 +119,16 @@ def setup(ctx, args):
                 backup_root_state=state, current_writer=table.get("writer_identity"),
                 rebind_required=bool(old and changed))
     result = gate(args, plan)
-    if args.apply:
+    if not args.apply:
+        return 0, result
+    with contextlib.ExitStack() as locks:
+        if not old:
+            check_orphan_wals(ctx)
         if old and changed:
+            try:
+                locks.enter_context(fs.KernelFileLock("run", Path(old["backupRoot"])))
+            except (OSError, fs.LockOrderError) as error:
+                raise ValueError("OLD_ROOT_BUSY") from error
             previous = config.partition(ctx, Path(old["backupRoot"]))
             fs.require(not os.path.lexists(previous / "pending-commit.json"), "PENDING_COMMIT")
             prior_run = config.optional(previous / "last-run.json", {}).get("last_run")
@@ -191,10 +219,16 @@ def resume(row):
     identifier = row["id"]
     def show():
         return run(["automations", "show", identifier])["automation"]
+    def owned(current):
+        return (current["precheck"]["command"] == row["precheck"]["command"]
+                and all(current.get(key) == row.get(key) for key in (
+                    "id", "bot", "agentId", "workspaceMode", "workspaceId", "projectId",
+                    "executionTargetId", "executionTargetType")))
+
     def same(current):
-        return all(current.get(key) == row.get(key) for key in (
-            "id", "precheck", "bot", "agentId", "workspaceMode", "workspaceId", "projectId",
-            "executionTargetId", "executionTargetType", "rrule", "timezone", "prompt"))
+        return owned(current) and all(current.get(key) == row.get(key) for key in (
+            "name", "precheck", "rrule", "timezone", "prompt"))
+
     before = show()
     fs.require(same(before) and before["enabled"] is False, "SCHEDULE_DRIFT")
     try:
@@ -206,10 +240,14 @@ def resume(row):
         pass
     try:
         current = show()
-        if same(current):
-            run(["automations", "edit", identifier, "--disabled"])
+        if owned(current):
+            try:
+                run(["automations", "edit", identifier, "--disabled"])
+            except Exception:
+                # An edit can succeed even if the response is lost.
+                pass
             current = show()
-            if same(current) and current["enabled"] is False:
+            if owned(current) and current["enabled"] is False:
                 return dict(id=identifier, status="disabled_reverted")
     except Exception:
         pass
@@ -460,7 +498,10 @@ def reconcile(identifier, ledger, alerts):
                 if newest:
                     cursors[identifier] = newest
                 return
-            if row.get("status") in ("running", "queued"):
+            if row.get("status") in ("running", "queued", "pending", "in_progress"):
+                # Descending history: only rows older than the oldest open run
+                # belong to a contiguous settled interval above the cursor.
+                newest = None
                 continue
             newest = newest or row["id"]
             if row.get("status") in ("failed", "error", "timeout") or (
@@ -524,7 +565,17 @@ def backup(ctx, args, root, settings):
                        pending.get("writer_identity") == writer, "WAL_MISMATCH")
             condition, table = storage.inspect(root, writer, pending)
             fs.require(condition != "foreign" or args.claim_writer, "WRITER_CONFLICT")
-        selected, claims, coverage, work = host_plan(args, settings, table, alerts)
+        prior = ledger.get("last_run", {})
+        debt = set(ledger.get("incomplete_hosts", []))
+        if not (prior.get("finished_at") and prior.get("ok") is True
+                and prior.get("verified_clean") is True and prior.get("alerts") == []):
+            debt.update(prior.get("hosts") or settings["hosts"])
+        if pending:
+            debt.update(settings["hosts"])
+        planning = dict(table, hosts=table["hosts"].copy())
+        for host in debt.intersection(planning["hosts"]):
+            planning["hosts"][host] = dict(planning["hosts"][host], ok=False)
+        selected, claims, coverage, work = host_plan(args, settings, planning, alerts)
         authorization = dict(boundary=config.boundary(ctx, root), settings=settings, hosts=selected,
                              bots={key: rows for key, (_, rows) in work.items()},
                              claim_writer=args.claim_writer, claim_slugs=claims, catchup_only=args.catchup_only,
@@ -534,7 +585,8 @@ def backup(ctx, args, root, settings):
         if args.apply:
             config.persist_writer(ctx, writer)
             fs.ensure_private_dir(state)
-            ledger["last_run"] = dict(run_id=run_id, started_at=time.time(), finished_at=None,
+            ledger["incomplete_hosts"] = sorted(debt | set(selected))
+            ledger["last_run"] = dict(run_id=run_id, hosts=selected, started_at=time.time(), finished_at=None,
                                       ok=False, alerts=[], verified_clean=False, automation_id=identifier)
             fs.atomic_write_json(last, ledger)
             if scheduled:
@@ -545,7 +597,8 @@ def backup(ctx, args, root, settings):
             if pending:
                 with root_lock():
                     table = storage.replay(root, wal, writer, alerts)
-                    fs.require(not wal.exists(), "MIRROR_REPAIR_PENDING")
+                    if wal.exists():
+                        raise ValueError(alerts[-1]["code"] if alerts else "PENDING_COMMIT")
                     coverage = table["hosts"].copy()
         shortcut = (args.catchup_only and not work and not pending and not alerts and not args.claim_writer
                     and all(coverage.get(key, {}).get("ok") is True for key in selected))
@@ -585,6 +638,9 @@ def backup(ctx, args, root, settings):
             now = time.time()
             receipt = dict(run_id=run_id, started_at=ledger["last_run"]["started_at"], finished_at=now, ok=not alerts and clean, alerts=alerts,
                            verified_clean=clean, automation_id=identifier)
+            receipt["hosts"] = selected
+            if receipt["ok"]:
+                ledger["incomplete_hosts"] = sorted(debt - set(selected))
             ledger["last_run"] = receipt
             if scheduled:
                 recent = ledger["recent_receipts"].setdefault(identifier, [])
