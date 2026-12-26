@@ -306,7 +306,7 @@ def configuration(ctx, schedule_pending=None):
     return base, overlay, effective(base, overlay)
 
 
-def image(path):
+def image(path, *, expected_outside_venv=None):
     """Full recovery identity includes modes and virtual environments, without following links."""
     fs.validate_no_link_ancestors(public_path(path).parent)
     try:
@@ -324,6 +324,13 @@ def image(path):
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("Unsupported file type")
     children = [(p.name, image(p)) for p in sorted(path.iterdir())]
+    if expected_outside_venv is not None:
+        # Use the same sample for both identities. Recursive calls include every
+        # member, including nested environments and version-control metadata.
+        unmanaged = [(name, child) for name, child in children if name != ".venv"]
+        outside = dict(kind="tree", sha256=digest(unmanaged), mode=mode)
+        if outside != expected_outside_venv:
+            raise RecoveryRequired("Unexpected change outside root .venv: " + str(path))
     return dict(kind="tree", sha256=digest(children), mode=mode)
 
 
@@ -541,9 +548,13 @@ def commit(plan):
                 try:
                     rebuild()
                 finally:
-                    actual = image(target)
-                    if not matches() or image(target) != actual:
-                        raise RecoveryRequired("Unexpected change outside virtual environment")
+                    approved = record["post"][str(i)]
+                    try:
+                        actual = image(target, expected_outside_venv=approved)
+                        if not actual or actual["kind"] != "tree" or not matches() or image(target) != actual:
+                            raise RecoveryRequired("Conflicting virtual environment rebuild: " + str(target))
+                    except (OSError, ValueError) as exc:
+                        raise RecoveryRequired("Cannot verify rebuilt tree: " + str(target)) from exc
                     record["post"][str(i)] = actual
                     write_record(path, record)
         if plan.batch:
