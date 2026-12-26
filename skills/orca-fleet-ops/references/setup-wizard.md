@@ -5,8 +5,8 @@
 
 ### S0 先看原意图
 显式救援优先。验活解释器后，治理的 `rollback`、`cleanup-backups` 和独立 `restore_bot.py` 直接走各自预演与审批。
-保留身份、路径、摘要和第三值保护。救援无需首配或 `ready`，运维事务按原 ID 核账回滚。
-“续开或核对定时”直接走 S7 查现网，不以首配或 `ready` 为前提。无法确认生效对象时只查不改。
+核身份、路径、摘要，保护第三值。救援无需首配或 `ready`，运维事务按原 ID 核账回滚。
+续开或核对定时直达 S7，无需首配或 `ready`。对象不明只查不改。
 
 ### S1 第 0 步先用系统工具找 Python
 按真实候选绝对路径运行 `"<python>" -I -B -S -c "import sys; print(sys.executable,sys.version); sys.exit(sys.version_info < (3,9))"`。
@@ -21,18 +21,21 @@ PowerShell 用调用运算符 `&`。只认退出 0 且输出真实解释器和 3
 无渠道、拒装或复验失败，给 https://www.python.org/downloads/ 后暂停。安装器成功不代替验活。
 
 ### S2 仅探已注册的确切包名
-从宿主注册表定位各自安装根下的 scripts，禁止扫兄弟目录。以下探态只查本机，不开远端、不建锁。
+换 Python、配置目录或状态目录属迁移。先按旧入口和旧路径核配置、旧分区未结状态，按 S7 查旧绑定及原启用态。
+旧入口或旧账不明即停写核账。再按新入口重算实际对象与边界，对照新旧差异。新目录空、`absent` 或补丁返回 false 均不免核、不转首装。
+迁移另批。停旧单须明批、逐单停用读回。备份先核旧根静止，换根走完整五步。重绑独立走 S7，gov 跳过定时。
+从注册表定位包内 scripts，禁扫兄弟目录。探态限本机，不建锁。
 - `orca-fleet-ops` 用 `fleet_ops.py setup-scan --local-only`，核事务 decision 与被钉住的 config.prev.json。
 - `orca-bot-governance` 用 `gov.py setup scan --local-only`，核 TxManifest 终态、双账及前后像。
 - `orca-bot-backup` 用 `bot_backup.py discover --local-only`，核配置读回、根状态及未结提交。
 核 `package, install_mode, config_path, config_state, blocked_reason, os_platform, host_timezone`，
-以及 `orca_available, current_worktree, existing_workspaces, installed_providers`。身份、安装根、配置位置分开核。外置路径按命令行、环境变量、自动推导的顺序取值，展示实际配置、状态和固定锁目录。
+以及 `orca_available, current_worktree, existing_workspaces, installed_providers`。分核身份、安装根与配置位置。按命令行、环境变量、自动推导顺序列配置、状态和固定锁目录。
 身份损坏或软链报 SELF_BOT_IDENTITY_CORRUPT，不降级全局。未结、损坏、权限或覆盖冲突按 `blocked` 保现场，列原因并核账。
 超时、缺字段、身份不明也停该包，不当 `absent` 覆写。无历史事务的有效配置可为 `ready`。
-当前包已配就直办日常请求，单点改配走 S8。无关包异常不挡当前业务，也不催配。
-当前缺配时只联动同 `install_mode` 的 absent 包。跨形态并存只提示，用户已定范围则不扩。
+已配直办，单改走 S8。无关包异常不阻断、不催配。
+缺配仅联动同 `install_mode` 的 absent 包。跨形态并存只提示，用户已定范围则不扩。
 仅同形态缺配至少两包且范围未明时问 Q0 “一次全配完（推荐），还是先只配当前一个？”
-按 ops → gov → backup 排入选包，进入该包阶段时只读对应附件。
+按 ops → gov → backup 排队，每阶段只读对应附件。
 
 ### S3 先选主机范围 H，再摸底一次
 C1 先剥 `ORCA_ENVIRONMENT`、`ORCA_PAIRING_CODE`、`ORCA_REMOTE_PAIRING`，固定已核 Orca，失败不换构建。
@@ -45,17 +48,17 @@ C1 先剥 `ORCA_ENVIRONMENT`、`ORCA_PAIRING_CODE`、`ORCA_REMOTE_PAIRING`，固
 队首包一次摸底，按需喂 `--survey-stdin`，仅内存传白名单脱敏 JSON，零 /tmp 中转、零向导进度文件。
 可传 `hosts`（id、kind、platform、online）、`selected_hosts` 与 `unreachable_hosts` 的 ID 列表等环境事实。
 不传 Bot 原行、specialty 或未脱敏正文。ops 不代查 Bot，backup 的 discover 不开远端终端，选根后另验。
-投影丢失仅重扫本地，未提交的选机意愿丢失重问 H。缺失信息不靠猜测补齐。
+投影丢失仅重扫本地，选机意愿丢失重问 H。
 
 ### S4 合并问，S5 第一拍确认，S6 顺次保存
-自动感知免问。合并必问，命中条件才追加，稳妥默认在确认单列全，允许当场喊改后重演。
+感知项免问，合并必问，按条件追加，列全默认值，可当场修改并重演。
 按入选包问模块、模板源、明文备份绝对目录。每日巡检与备份合一题，备份位置不能用“全按推荐”代填。
 随用户语言用大白话。global 说明全局外置配置不在 Bot 备份五根内，POSIX 用 XDG，Windows 用 APPDATA 与 LOCALAPPDATA。
 bot 在括号附稳定 ID、路径和摘要前缀，说明所选 Bot 的 `<bot-home>/config/<pkg>/` 随五根入备，state 不入备。
 逐包真实 `--dry-run`，联合确认单分节列对象、路径、主机与缺口、差异、默认、遮蔽、风险及恢复限制。
 每节展示摘要前 12 位，绑定完整 64 位。第一拍只保存配置，不迁移、不备份、不挂定时。换根另含明确停单审批。
 界面与安装形态独立。Bot 在维护者正文直出全单，附一张紧凑 `Needs you` 卡，绑定维护者、任务、活跃问题和计划版本。
-外部群聊或非维护者线程不露完整路径，转私密审批。终端编号列同单，要求明确回复“批准保存第几节＋最新摘要前缀”。
+外部群聊或非维护者线程不露完整路径，转私密审批。终端编号列同单，要求回复“批准保存第几节＋最新摘要前缀”。
 每拍独立绑定动作与子集。调用、口头偏好、草稿、旧回复、含糊评论都不授权，改项或漂移重演重批。
 只对获批子集按 ops → gov → backup 独立实写、逐包读回。
 - ops 核 `plan_digest` 与 `verified_committed`。`no_change` 仅核一致，`dry_run_ready` 仅预演。
@@ -74,23 +77,23 @@ global 合问一次可启动 `--provider` 和唯一目标，优先既有 `--work
 明选 `--repo` 或 `--project`（后者可带 `--host`）须核项目、执行目标与多机设置，说明每次新建工作树，无法唯一解析停手动。
 bot 仅用 `--bot` 核名称与稳定 ID、新会话及聊天投递，排除全局参数。显式传本机时区，推荐备份 06:00、补采 18:00、巡检 10:00。
 第二拍卡逐单必填“实际作用对象”行，列主轮或补采、实际写根或巡检范围、主机与例外、执行身份与运行目标。
-列频率时区、摘要前缀、启用后果与失败停用退路。备份说明首轮认领、明文实写与裁剪，逐单批准，用“批准第几单＋摘要前缀＋仅建禁用或验真后启用”明确意图。
+列频率时区、摘要前缀、启用后果与停用退路。备份列首轮认领、明文实写与裁剪。逐单回复“批准第几单＋摘要前缀＋仅建禁用或验真后启用”。
 仅用 `schedule-apply` 或 `schedule` 经 `_rt06.py` 挂接，禁止手拼 automations create。
 先建禁用，再 show 逐字段验真。默认停禁用，只有预演已含且获批 `--enable-after-verify` 才启用并二次 show。
 失联或不符按同 ID 核归属，在已批退路内试停复读。仅确证禁用才报已停，否则报未决并阻断后单。
 
 ### S8 收尾与日后单点改配
 纯初始化即止。原带工作意图仅续只读 patrol、soul check、skills check 或 `backup --dry-run`，实写另批。
-单点走 `--patch-stdin`，仅合原 config.json，对象递归、数组整体替换，null 是显式值且须过类型校验，无隐式删除，拒未知键。
+入口迁移先走 S2。单改用 `--patch-stdin`，仅合原 config.json，对象递归、数组整体替换，null 是显式值且须过类型校验，无隐式删除，拒未知键。
 只读 overrides.json 不回写，列 `overrides_shadowed_keys`，实写前重核两层。边界改变走重绑，换根先执行本包停单与静止检查。
 `scope_boundary_changed == false` 仅表示本次改动本身不要求重绑。仅经 S7 list/show 核实已启、模式和完整边界才报现网正常。
-未建、禁用、漂移、未核实分别报，普通业务改动不因查不到定时强迫重绑。
+未建、禁用、漂移、未核实分别报，仅改留存等业务项不因禁用或查不到定时强迫重绑。
 <!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_MD_END>>> -->
 
 ## 运维分节
 以下子命令接在 `fleet_ops.py` 后。外置目录需要覆盖时，预演与实写均在子命令后加 `--config-dir <目录> --state-dir <目录>`。
 自动感知用 `setup-scan --local-only`。S3 用 `setup-scan --survey-stdin` 读选定范围，默认本机可用 `setup-scan`。
-检查 `facts` 中 tools、skills、bundled、plugins、profile_database 和现有 migration。看 `gaps`，不能把未采到报成零。
+检查 `facts` 中 tools、skills、bundled、plugins、profile_database，另核顶层 migration。看 `gaps`，不能把未采到报成零。
 转交 `survey_projection` 前分包过滤。多机先排除未获准的远端，禁止用实际可达名单缩写 hosts.selected。
 
 ### 合并必问与默认
