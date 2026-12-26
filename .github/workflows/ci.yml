@@ -1,0 +1,76 @@
+name: Offline contracts
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contracts-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+        python-version: ["3.9", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Check committed copies before tests
+        run: python -I -B tools/sync_shared.py --check --json
+      - name: Verify auditor and audit installed skill layouts
+        shell: python -I -B {0}
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          revision = "dd83dbf020897105286a27e627bfd12e58c27b52"
+          expected = "25e75eec045030d6831c523883e8a355b0053ae615654aebd6a2dd9a97e2c6a8"
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+              git = ["git", "-C", folder, "-c", "core.autocrlf=false"]
+              subprocess.run([*git, "init"], check=True)
+              subprocess.run([*git, "fetch", "--depth=1", "https://github.com/AresJef/agent-instruction-docs.git",
+                              revision], check=True)
+              subprocess.run([*git, "checkout", "--detach", revision], check=True)
+              auditor = Path(folder) / "scripts/audit_instructions.py"
+              if hashlib.sha256(auditor.read_bytes()).hexdigest() != expected:
+                  raise SystemExit("Unexpected auditor digest")
+              for package in ("orca-fleet-ops", "orca-bot-governance", "orca-bot-backup"):
+                  subprocess.run([sys.executable, "-I", "-B", auditor, "--type", "skill", "--strict",
+                                  Path("skills") / package / "SKILL.md"], check=True)
+      - name: Discover each suite independently and from the repository root
+        shell: python -I -B {0}
+        run: |
+          import subprocess
+          import sys
+
+          for folder in ("tests", "skills/orca-fleet-ops/tests", "skills/orca-bot-governance/tests",
+                         "skills/orca-bot-backup/tests"):
+              for extra in ([], ["-t", "."]):
+                  subprocess.run([sys.executable, "-I", "-B", "-m", "unittest", "discover",
+                                  "-s", folder, "-v", *extra], check=True)
+      - name: Require a clean checkout
+        if: always()
+        shell: python -I -B {0}
+        run: |
+          import subprocess
+
+          changes = subprocess.check_output(["git", "status", "--short"], text=True)
+          if changes:
+              raise SystemExit(changes)

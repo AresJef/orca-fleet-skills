@@ -1,0 +1,167 @@
+"""Repository contracts checked against the index and installed package trees."""
+import ast
+from graphlib import TopologicalSorter
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import unittest
+from urllib.parse import unquote, urlsplit
+
+if __package__:
+    from .sandbox import ROOT, backup, fleet, gov
+else:
+    from sandbox import ROOT, backup, fleet, gov
+
+PACKAGES = (fleet.PACKAGE, gov.PACKAGE, backup.PACKAGE)
+STDLIB = set("""
+argparse base64 concurrent contextlib copy ctypes dataclasses datetime errno fcntl gzip hashlib
+importlib io itertools json msvcrt os pathlib platform queue re runpy shlex shutil signal sqlite3
+ssl stat subprocess sys tarfile tempfile threading time types unicodedata urllib uuid zipfile zlib
+""".split())
+
+
+def imports(nodes):
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                raise ValueError("Unexpected relative import")
+            for alias in node.names:
+                yield node.module + "." + alias.name
+
+
+def metadata(text):
+    # The published subset uses two levels, plain names and JSON scalar values.
+    result = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"(  )?([\w-]+):(?: (.+))?", line)
+        if not match:
+            raise ValueError(line)
+        indent, key, raw = match.groups()
+        parent = section if indent else result
+        if key in parent:
+            raise ValueError("Duplicate key " + key)
+        if raw is None:
+            section = parent[key] = {}
+        elif key == "name":
+            parent[key] = raw
+        else:
+            parent[key] = json.loads(raw)
+    return result
+
+
+class RepositoryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        names = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
+        cls.files = [ROOT / name for name in names if name]
+        cls.trees = {p: ast.parse(p.read_bytes(), filename=str(p), feature_version=9)
+                     for p in cls.files if p.suffix == ".py"}
+
+    def test_no_drift(self):
+        raw = subprocess.check_output([sys.executable, "-I", "-B", "tools/sync_shared.py",
+                                       "--check", "--json"], cwd=ROOT)
+        report = json.loads(raw)
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["changes"], [])
+        self.assertEqual(report["errors"], [])
+
+    def test_clean_sources(self):
+        private = ["chi" + "ef", "/Use" + "rs/", "Resilio" + "Sync", "Macmini" + "-M4",
+                   "MacBookAir" + "-M5", "MacBookPro" + "-M1"]
+        for path in self.files:
+            data = path.read_bytes()
+            name = path.relative_to(ROOT).as_posix()
+            self.assertNotIn(b"\r", data, name)
+            for pattern in private:
+                self.assertNotIn(pattern.casefold(), (name + data.decode()).casefold(), name)
+            # Three public literals match the backup scanner's entropy or
+            # credential heuristic. Mask only these exact values at source.
+            literals = {
+                ".github/workflows/ci.yml": "dd83dbf020897105286a" + "27e627bfd12e58c27b52",
+                "skills/orca-bot-governance/assets/config.example.json": "AresJef/" + "orca-bot-templates",
+                "tests/test_shared_core.py": 'tok' + 'en=' + '"token"',
+            }
+            if name in literals:
+                data = data.replace(literals[name].encode(), b"")
+            with self.subTest(file=name):
+                backup.probe.scan_bytes(name, data)
+            if path in self.trees and "tests" not in path.relative_to(ROOT).parts:
+                self.assertFalse(any(isinstance(n, ast.Assert) for n in ast.walk(self.trees[path])), name)
+
+    def test_import_boundaries(self):
+        leaves = [ROOT / "shared" / name for name in ("_fleet_fs.py", "_fleet_common.py", "_orca_remote.py")]
+        leaves.extend([gov.SCRIPTS / "_target_ops.py", gov.SCRIPTS / "_replace_self.py",
+                       backup.SCRIPTS / "restore_bot.py", backup.SCRIPTS / "_obb/probe.py"])
+        for path in leaves:
+            for name in imports(ast.walk(self.trees[path])):
+                self.assertIn(name.split(".")[0], STDLIB, (path, name))
+        common = self.trees[ROOT / "shared/_fleet_common.py"]
+        for name in imports(ast.walk(common)):
+            self.assertNotIn("_fleet_fs", name.split("."))
+        entry = self.trees[backup.SCRIPTS / "bot_backup.py"]
+        for name in imports(entry.body):
+            self.assertIn(name.split(".")[0], STDLIB)
+        for package in PACKAGES:
+            scripts = package / "scripts"
+            modules = {".".join(p.relative_to(scripts).with_suffix("").parts): tree
+                       for p, tree in self.trees.items() if scripts in p.parents}
+            self.assertTrue(modules)
+            graph = TopologicalSorter()
+            for module, tree in modules.items():
+                graph.add(module)
+                for name in imports(ast.walk(tree)):
+                    if name.split(".")[0] in STDLIB or name == "tomllib":
+                        continue
+                    dependency = name if name in modules else name.rpartition(".")[0]
+                    self.assertIn(dependency, modules, (module, name))
+                    graph.add(module, dependency)
+            self.assertEqual(set(graph.static_order()), set(modules))
+
+    def test_exclusions(self):
+        self.assertFalse(list(gov.PACKAGE.rglob("_rt06.py")))
+        self.assertFalse(any(key.startswith("schedule") for key in gov.gov.COMMANDS))
+        for path in backup.SCRIPTS.rglob("*.py"):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?i)v1|stateAllowlist|quarantine_review")
+        for path in (fleet.PACKAGE / "assets").rglob("*.json"):
+            self.assertNotRegex(path.read_text(encoding="utf-8"),
+                                r'(?i)orca_app|"(?:default_?)?(?:model|(?:reasoning_?)?effort|thinking)"\s*:')
+        helper = (gov.SCRIPTS / "_replace_self.py").read_text(encoding="utf-8")
+        self.assertTrue(helper.startswith("# <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_START>>>"))
+        _, marker, unique = helper.partition("# <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_END>>>")
+        self.assertTrue(marker)
+        self.assertLessEqual(len(unique.splitlines()), 85)
+
+    def test_metadata_and_links(self):
+        docs = {ROOT / "README.md": ROOT, ROOT / "shared/first-run.md": ROOT}
+        for package in PACKAGES:
+            interface = metadata((package / "agents/openai.yaml").read_text(encoding="utf-8"))
+            self.assertIs(interface["policy"]["allow_implicit_invocation"], False)
+            self.assertIn("$" + package.name, interface["interface"]["default_prompt"])
+            skill = package / "SKILL.md"
+            text = skill.read_text(encoding="utf-8")
+            self.assertLessEqual(sum(bool(line.strip()) for line in text.splitlines()), 45)
+            self.assertTrue(text.startswith("---\n"))
+            header = metadata(text.split("---\n", 2)[1])
+            self.assertEqual(header["name"], package.name)
+            self.assertEqual(header["metadata"]["version"], "1.0.0")
+            self.assertLessEqual(len(header["description"]), 220)
+            for phrase in ("人工点名", "不授权写盘"):
+                self.assertIn(phrase, header["description"])
+            docs[skill] = package
+            docs.update({p: package for p in (package / "references").glob("*.md")})
+        self.assertEqual(len(docs), 15)
+        for doc, boundary in docs.items():
+            for target in re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
+                link = urlsplit(target)
+                if link.scheme in ("https", "http", "mailto") or target.startswith("#"):
+                    continue
+                path = (doc.parent / unquote(link.path)).resolve()
+                self.assertIn(boundary, path.parents, (doc, target))
+                self.assertTrue(path.is_file(), (doc, target))
