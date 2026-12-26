@@ -58,23 +58,59 @@ def _json_index(data):
 
 
 _KEY = rb"[A-Za-z0-9_-]+(?:[.][A-Za-z0-9_-]+)*"
-_VALUE = rb"""(?:true|false|-?(?:0|[1-9][0-9]*)|"(?:\\.|[^"\\\x00-\x1f])*"|'[^'\x00-\x1f]*')"""
+_VALUE = rb"""(?:true|false|-?(?:0|[1-9][0-9]*)|"(?:\\.|[^"\\\x00-\x1f\x7f])*"|'[^'\x00-\x1f\x7f]*')"""
 _LINE = re.compile(rb"(" + _KEY + rb")[ \t]*=[ \t]*(" + _VALUE + rb")[ \t]*(?:#.*)?")
 _TABLE = re.compile(rb"\[(" + _KEY + rb")\][ \t]*(?:#.*)?")
 
 
+_ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+_CONTROL = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _decode_basic_string(token):
+    # _LINE has already checked the delimiters and raw characters.
+    text = token[1:-1].decode()
+    parts = []
+    start = 0
+    while True:
+        slash = text.find("\\", start)
+        if slash < 0:
+            parts.append(text[start:])
+            return "".join(parts)
+        parts.append(text[start:slash])
+        escape = text[slash + 1:slash + 2]
+        start = slash + 2
+        if escape in _ESCAPES:
+            parts.append(_ESCAPES[escape])
+        elif escape in ("u", "U"):
+            width = 4 if escape == "u" else 8
+            digits = text[start:start + width]
+            if len(digits) != width or not re.fullmatch("[0-9a-fA-F]+", digits):
+                raise ValueError("Invalid TOML Unicode escape")
+            scalar = int(digits, 16)
+            if scalar > 0x10FFFF or 0xD800 <= scalar <= 0xDFFF:
+                raise ValueError("Invalid TOML Unicode scalar")
+            parts.append(chr(scalar))
+            start += width
+        else:
+            raise ValueError("Invalid TOML escape")
+
+
 def _toml_index(data):
-    data.decode()
+    text = data.decode()
     if sys.version_info >= (3, 11):
         import tomllib
-        tomllib.loads(data.decode())
+        tomllib.loads(text)
     spans, ends = {}, {}
     section = ()
     offset = 0
     for raw in data.split(b"\n"):
-        line = raw.rstrip(b"\r").lstrip(b" \t")
-        if b"\r" in line or b"\0" in line:
+        line = raw
+        if offset + len(raw) < len(data) and raw.endswith(b"\r"):
+            line = raw[:-1]
+        if _CONTROL.search(line):
             raise ValueError("Invalid TOML control character")
+        line = line.lstrip(b" \t")
         table = _TABLE.fullmatch(line)
         if table:
             ends[section] = (offset, 0)
@@ -89,8 +125,13 @@ def _toml_index(data):
             key = section + tuple(match[1].decode().split("."))
             if key in spans or key in ends:
                 raise ValueError("Duplicate TOML key")
+            if any(key[:i] in ends for i in range(len(section) + 1, len(key))):
+                raise ValueError("Dotted key redefines a TOML table")
             if match[2].startswith(b'"'):
-                json.loads(match[2])
+                _decode_basic_string(match[2])
+            elif len(match[2].lstrip(b"-")) > 4300 and not match[2].startswith(b"'"):
+                # Match the default decimal conversion limit on Python 3.11+.
+                raise ValueError("TOML integer too long")
             start = offset + len(raw) - len(raw.lstrip(b" \t"))
             spans[key] = start + match.start(2), start + match.end(2)
         offset += len(raw) + 1
@@ -115,12 +156,19 @@ def patch(data, values, toml):
             raise ValueError("Expected a scalar and a portable dotted key")
         key = tuple(name.split("."))
         encoded = json.dumps(value, ensure_ascii=False).encode()
+        if toml and isinstance(value, str):
+            encoded = encoded.replace(b"\x7f", b"\\u007f")
         if key in spans:
             start, end = spans[key]
             old = data[start:end]
             if old.startswith((b"{", b"[")):
                 raise ValueError("Cannot replace a container")
-            current = old[1:-1].decode() if toml and old.startswith(b"'") else json.loads(old)
+            if toml and old.startswith(b'"'):
+                current = _decode_basic_string(old)
+            elif toml and old.startswith(b"'"):
+                current = old[1:-1].decode()
+            else:
+                current = json.loads(old)
             if type(current) is type(value) and current == value:
                 continue
             edits.append((start, end, encoded))
