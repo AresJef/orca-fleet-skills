@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "templateSources": [
+    {"id": "official", "type": "github", "repo": "AresJef/orca-bot-templates", "ref": "main"}
+  ],
+  "defaultTemplate": "base",
+  "templateOverrides": {},
+  "skillSources": [],
+  "minCliVersions": {},
+  "hosts": ["local"],
+  "canary": true,
+  "_examples": {
+    "localTemplateSource": {"id": "local", "type": "local", "path": "<absolute template directory>"},
+    "templateOverrides": {"base": {"from": ["official", "local"], "use": "local"}},
+    "skillSource": {"id": "tools", "type": "local", "path": "<absolute package directory>", "exec_files": []}
+  }
+}
