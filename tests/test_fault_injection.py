@@ -1,5 +1,7 @@
 """Offline integration faults at the boundary between preview and execution."""
 from pathlib import Path
+import threading
+from unittest.mock import patch
 
 
 if __package__:
@@ -19,21 +21,6 @@ class ScheduleRecoveryTests(Sandbox):
         self.ops.setUp()
         self.ops.configure()
         self.command = [*self.ops.schedule, "--enable-after-verify"]
-        # Extend only the temporary shim. Faults follow actions, independent
-        # of how many inventory queries the CLI makes before an edit.
-        adapter = self.ops.home / "adapter.py"
-        source = adapter.read_text(encoding="utf-8")
-        hook = """
-    if args[:2] == ["automations", "create"] and state.pop("lose_create", False):
-        fault["lost"] = True
-    if args[:2] == ["automations", "show"]:
-        row = state["automations"][args[2]]
-        if row["enabled"] and "on_enabled_show" in state:
-            fault.update(state.pop("on_enabled_show"))
-"""
-        marker = "def handle(state, args, fault):"
-        self.assertIn(marker, source)
-        adapter.write_text(source.replace(marker, marker + hook), encoding="utf-8")
 
     def inject(self, **faults):
         fleet.write(self.ops.db, dict(fleet.read(self.ops.db), **faults))
@@ -168,15 +155,7 @@ class RootChangeTests(Sandbox):
 
     def test_h5_backup_reentry(self):
         b = self.b
-        adapter = b.home / "adapter.py"
-        source = adapter.read_text(encoding="utf-8")
-        marker = "def handle(state, args, fault):"
-        hook = """
-    if args[:2] == ["automations", "create"] and not state["automations"]:
-        fault["lost"] = True
-"""
-        self.assertIn(marker, source)
-        adapter.write_text(source.replace(marker, marker + hook), encoding="utf-8")
+        backup.write(b.db, dict(backup.read(b.db), lose_create=True))
         cmd = [*SCHEDULE, "--enable-after-verify"]
         plan = b.call(*cmd)
         failed = b.call(*cmd, "--apply", "--expect-plan-sha", plan["plan_sha256"], rc=1)
@@ -335,3 +314,148 @@ class ConfigurationTests(Sandbox):
             c.apply("skills-migrate", "--stage", str(stage))
             self.assertEqual(fleet.read(c.active)["migration"]["stage"], stage)
             self.assertEqual(source.read_bytes(), b"original")
+
+
+class BackupFaultTests(Sandbox):
+    def setUp(self):
+        self.case = self.fixture(backup.BackupTests)
+        self.case.configure()
+
+    def test_switch_root_after_long_history(self):
+        case = self.case
+        identifier = case.apply(*SCHEDULE)["receipt"]["id"]
+        state = backup.read(case.db)
+        state["runs"] = [dict(id=str(n), automationId=identifier, status="completed") for n in range(29)]
+        backup.write(case.db, state)
+        destination = dict(backupRoot=str(case.home / "new"))
+        case.apply(*PATCH, data=destination)
+        self.assertEqual(backup.read(case.ctx.config_location)["backupRoot"], destination["backupRoot"])
+        calls = [row["args"][:8] for row in backup.read(case.db)["calls"]]
+        self.assertIn(["automations", "runs", "--id", identifier, "--limit", "20", "--cursor", "20"], calls)
+
+    def test_second_page_activity_and_cursor_guards(self):
+        for fault in ("running", "unknown", "cycle", "limit"):
+            pages = []
+
+            def route(args):
+                self.assertEqual(args[:6], ["automations", "runs", "--id", "job", "--limit", "20"])
+                self.assertEqual(args[6:], ["--cursor", str(len(pages))] if pages else [])
+                pages.append(args)
+                if len(pages) == 1:
+                    return dict(runs=[dict(status="completed")] * 20, nextCursor="1")
+                if fault in ("running", "unknown"):
+                    return dict(runs=[dict(status=fault)])
+                return dict(runs=[], nextCursor="1" if fault == "cycle" else str(len(pages)))
+
+            with self.subTest(fault=fault), patch.object(backup.engine, "run", route):
+                with self.assertRaisesRegex(ValueError, "OLD_ROOT_BUSY"):
+                    backup.engine.require_idle("job")
+                self.assertEqual(len(pages), 100 if fault == "limit" else 2)
+
+    def journal(self, slug):
+        case = self.case
+        table = backup.read(case.table)
+        batch = {}
+        for name in (slug, "beta"):
+            content = ("new-" + name).encode()
+            old = table["bots"]["beta"]["bundle"]
+            meta = dict(old["files"]["SOUL.md"], size=len(content), sha256=backup.fs.sha256_bytes(content))
+            batch[name] = (dict(old, bot_id=name, files={"SOUL.md": meta}), {"SOUL.md": content})
+        stage = backup.storage.stage_root(case.root, table)
+        policy = dict(days=1, keepLast=1, maxSnapshots=1)
+        commits = backup.storage.prepare(case.root, stage, table, batch, policy, [])
+        if slug == "gamma":
+            commits[slug]["failed"] = True
+        backup.write(case.wal, dict(root=str(case.root), original_sha=backup.fs.sha256_file(case.table),
+                                    writer_identity=backup.config.writer(case.ctx),
+                                    per_bot_commits=commits, hosts=table["hosts"]))
+        return table["bots"].get(slug)
+
+    def replay_conflict(self, slug, previous, witness):
+        case = self.case
+        writer = backup.config.writer(case.ctx)
+        for _ in range(2):
+            alerts = []
+            backup.storage.replay(case.root, case.wal, writer, alerts)
+            self.assertIn(dict(code="MIRROR_SYNC_CONFLICT", slug=slug), alerts)
+            self.assertEqual(backup.read(case.table)["bots"].get(slug), previous)
+            self.assertTrue(backup.read(case.wal)["per_bot_commits"][slug]["conflict"])
+            self.assertEqual(witness.read_bytes(), b"unique mirror version")
+            self.assertEqual((case.root / "latest/beta/SOUL.md").read_bytes(), b"new-beta")
+        witness.unlink()
+        if backup.fs.conflict_path(witness.parent.relative_to(case.root / "latest" / slug)):
+            witness.parent.rmdir()
+        alerts = []
+        backup.storage.replay(case.root, case.wal, writer, alerts)
+        self.assertEqual(alerts, [])
+        self.assertFalse(case.wal.exists())
+
+    def test_tracked_conflict_removed_at_source(self):
+        case = self.case
+        source = case.alpha / "memory/item.sync-conflict-device"
+        source.parent.mkdir()
+        source.write_bytes(b"tracked")
+        case.apply("backup")
+        source.unlink()
+        witness = case.root / "latest/alpha/memory" / source.name
+        witness.write_bytes(b"unique mirror version")
+        before = backup.read(case.table)["bots"]["alpha"]
+        (case.bots / "beta/SOUL.md").write_bytes(b"healthy")
+        result = case.apply("backup", rc=10)
+        self.assertEqual(result["alerts"], [dict(code="MIRROR_SYNC_CONFLICT", slug="alpha")])
+        self.assertEqual(backup.read(case.table)["bots"]["alpha"], before)
+        self.assertEqual(witness.read_bytes(), b"unique mirror version")
+        self.assertEqual((case.root / "latest/beta/SOUL.md").read_bytes(), b"healthy")
+        witness.write_bytes(b"tracked")
+        previous = self.journal("alpha")
+        witness.write_bytes(b"unique mirror version")
+        self.replay_conflict("alpha", previous, witness)
+        case.apply("backup")
+        self.assertFalse(witness.exists())
+
+    def test_concurrent_conflict_during_publication_and_revert(self):
+        case = self.case
+        case.apply("backup")
+        original = backup.storage.cleanup_mirror
+        enumerate_folder = Path.iterdir
+        for slug in ("alpha", "gamma"):
+            folder = case.root / "latest" / slug
+            for index, suffix in enumerate(backup.fs.CONFLICT_SUFFIXES):
+                previous = self.journal(slug)
+                folder.mkdir(exist_ok=True)
+                extra = folder / "extra"
+                extra.write_bytes(b"ordinary")
+                witness = folder / ("copy" + suffix + "-device")
+                if index % 2:
+                    witness = witness / "payload"
+
+                injected = threading.Event()
+
+                def write_conflict():
+                    injected.set()
+                    witness.parent.mkdir(parents=True, exist_ok=True)
+                    witness.write_bytes(b"unique mirror version")
+
+                def after_snapshot(path):
+                    # Freeze the first listing, then let a real writer add a
+                    # conflict before cleanup performs the next enumeration.
+                    entries = list(enumerate_folder(path))
+                    if path == folder and not injected.is_set():
+                        writer = threading.Thread(target=write_conflict)
+                        writer.start()
+                        writer.join(timeout=5)
+                        self.assertFalse(writer.is_alive())
+                        self.assertTrue(witness.exists())
+                    return iter(entries)
+
+                def cleanup(path, *args, **kwargs):
+                    if path != folder:
+                        return original(path, *args, **kwargs)
+                    with patch.object(Path, "iterdir", after_snapshot):
+                        return original(path, *args, **kwargs)
+
+                with self.subTest(slug=slug, suffix=suffix):
+                    with patch.object(backup.storage, "cleanup_mirror", cleanup):
+                        # Stop injection before manual removal and the final replay.
+                        self.replay_conflict(slug, previous, witness)
+                    self.assertFalse(extra.exists())

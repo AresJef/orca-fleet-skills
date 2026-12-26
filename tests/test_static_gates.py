@@ -140,15 +140,6 @@ class RepositoryTests(unittest.TestCase):
             self.assertNotIn(b"\r", data, name)
             for pattern in private:
                 self.assertNotIn(pattern.casefold(), (name + data.decode()).casefold(), name)
-            # Three public literals match the backup scanner's entropy or
-            # credential heuristic. Mask only these exact values at source.
-            literals = {
-                ".github/workflows/ci.yml": "dd83dbf020897105286a" + "27e627bfd12e58c27b52",
-                "skills/orca-bot-governance/assets/config.example.json": "AresJef/" + "orca-bot-templates",
-                "tests/test_shared_core.py": 'tok' + 'en=' + '"token"',
-            }
-            if name in literals:
-                data = data.replace(literals[name].encode(), b"")
             with self.subTest(file=name):
                 backup.probe.scan_bytes(name, data)
             if path in self.trees and "tests" not in path.relative_to(ROOT).parts:

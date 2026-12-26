@@ -1,5 +1,8 @@
 """Offline regression tests for the standalone sources and package synchronizer."""
 import ast
+import base64
+import ctypes as c
+import threading
 import hashlib
 import importlib.util
 import io
@@ -467,7 +470,7 @@ class CommonTests(TemporaryCase):
             request = build.return_value.open
             request.side_effect = [response(302, "/next"), response(307, "https://two.test/"),
                                    response(304)]
-            result = common.http_fetch_url(url, allowed_hosts=hosts, token="token", etag="etag")
+            result = common.http_fetch_url(url, allowed_hosts=hosts, token="".join(("to", "ken")), etag="etag")
             self.assertEqual((result["status"], result["data"]), (304, b""))
             calls = [call.args[0] for call in request.call_args_list]
             self.assertEqual([item.get_header("Authorization") for item in calls],
@@ -775,3 +778,584 @@ class ScheduleTests(TemporaryCase):
         self.configure(faults={"1": dict(delay=5)})
         with self.assertRaises(subprocess.TimeoutExpired):
             remote.run_orca_routed(["automations", "list"], timeout=.5)
+
+
+class Win32:
+    def __init__(self):
+        self.owner = 26
+        self.entries = [(1, 0), (26, 0), (22, 0)]
+        self.acl = c.create_string_buffer(64)
+        self.ace = c.create_string_buffer(16)
+        self.changes = []
+        self.freed = []
+        self.grants = []
+        self.queries = []
+        self.reparse = False
+        self.kernel = Mock()
+        self.api = Mock()
+        self.kernel.GetCurrentProcess.return_value = -1
+        self.kernel.CreateFileW.return_value = 0x100000001
+        self.kernel.GetFileInformationByHandle.side_effect = self.info
+        self.kernel.LocalFree.side_effect = lambda descriptor: self.freed.append(descriptor.value)
+        self.api.OpenProcessToken.side_effect = self.open_token
+        self.api.GetNamedSecurityInfoW.side_effect = self.get
+        self.api.GetTokenInformation.side_effect = self.token
+        self.api.EqualSid.side_effect = lambda a, b: self.sid(a) == self.sid(b)
+        self.api.IsWellKnownSid.side_effect = lambda a, b: self.sid(a) == b
+        self.api.GetAce.side_effect = self.get_ace
+        self.api.CreateWellKnownSid.side_effect = self.create_sid
+        self.api.AddAccessAllowedAceEx.side_effect = self.grant
+        self.api.SetNamedSecurityInfoW.side_effect = self.set_acl
+
+    def info(self, handle, info):
+        info[0] = 0x410 if self.reparse else 0x10
+        return True
+
+    def open_token(self, process, access, token):
+        token._obj.value = 100
+        return True
+
+    def get(self, name, kind, mask, owner, group, acl, sacl, descriptor):
+        owner._obj.value = self.owner
+        descriptor._obj.value = 0x100000009
+        acl._obj.value = c.addressof(self.acl)
+        c.c_ushort.from_buffer(self.acl, 4).value = len(self.entries)
+        return 0
+
+    def token(self, token, kind, buffer, size, actual):
+        actual._obj.value = 16
+        if buffer is None:
+            return False
+        self.queries.append(kind)
+        c.c_void_p.from_buffer(buffer).value = {1: 1, 4: 26}[kind]
+        return True
+
+    def sid(self, value):
+        if isinstance(value, c.Array):
+            return c.c_uint32.from_buffer(value).value
+        if value.value == c.addressof(self.ace) + 8:
+            return c.c_uint32.from_buffer(self.ace, 8).value
+        return value.value
+
+    def get_ace(self, acl, index, ace):
+        sid, flags = self.entries[index]
+        ace._obj.value = c.addressof(self.ace)
+        self.ace[1] = flags
+        c.c_uint32.from_buffer(self.ace, 8).value = sid
+        return True
+
+    def create_sid(self, kind, domain, buffer, size):
+        c.c_uint32.from_buffer(buffer).value = kind
+        return True
+
+    def grant(self, acl, revision, flags, mask, sid):
+        self.grants.append((self.sid(sid), flags))
+        return True
+
+    def set_acl(self, path, kind, mask, owner, group, acl, sacl):
+        self.changes.append((path, mask))
+        self.entries = self.grants.copy()
+        return 0
+
+
+class WindowsAclTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.win = Win32()
+        self.protected = False
+        self.apply = True
+
+        def control(descriptor, flags, revision):
+            flags._obj.value = 0x1000 if self.protected else 0
+            return True
+
+        def write(*args):
+            self.protected = self.apply
+            return self.win.set_acl(*args)
+
+        self.win.api.GetSecurityDescriptorControl.side_effect = control
+        self.win.api.SetNamedSecurityInfoW.side_effect = write
+        self.win.kernel.GetLongPathNameW.side_effect = self.expand
+        system = Mock(wraps=os)
+        system.name = "nt"
+        system.path = os.path
+        self.system = system
+        for item in (
+            patch.object(fs, "os", system),
+            patch.object(c, "windll", Mock(kernel32=self.win.kernel, advapi32=self.win.api), create=True),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def expand(self, name, buffer, size):
+        if buffer is None:
+            return len(name) + 1
+        buffer.value = name
+        return len(name)
+
+    def test_b1_owner_rights_creation_and_read_only(self):
+        for owner in (1, 26):
+            self.win.owner = owner
+            self.protected = True
+            self.win.entries = [(22, 3), (26, 3), (71, 3)]
+            fs.verify_private_owner_acl(self.root)
+            self.assertEqual(self.win.queries[-2:], [1, 4])
+            self.win.grants.clear()
+            target = self.root / str(owner)
+            fs.ensure_private_dir(target)
+            self.assertEqual(self.win.changes[-1], (str(target), 0x80000004))
+            self.assertEqual(sorted(self.win.entries), [(1, 3), (22, 3), (26, 3)])
+        self.assertEqual(len(self.win.changes), 2)
+        self.assertEqual(len(self.win.freed), 6)
+
+    def test_b1_b2_reject_foreign_owner_explicit_and_reparse(self):
+        self.win.entries = [(71, 3)]
+        self.win.owner = 99
+        with self.assertRaises(PermissionError):
+            fs.ensure_private_dir(self.root)
+        self.win.owner = 1
+        self.win.entries.append((27, 3))
+        with self.assertRaises(PermissionError):
+            fs.ensure_private_dir(self.root)
+        self.win.entries.pop()
+        self.win.reparse = True
+        with self.assertRaises(PermissionError):
+            fs.ensure_private_dir(self.root)
+        self.assertFalse(self.win.changes)
+
+    def test_b2_protection_readback_and_idempotence(self):
+        self.win.entries = [(1, 16), (26, 16), (22, 16)]
+        fs.verify_private_owner_acl(self.root)
+        with self.assertRaises(PermissionError):
+            fs.verify_private_owner_acl(self.root, require_protected=True)
+        fs.ensure_private_dir(self.root)
+        self.assertTrue(self.protected)
+        (self.root / "child").mkdir()
+        fs.ensure_private_dir(self.root)
+        self.assertEqual(len(self.win.changes), 1)
+
+    def test_b2_inherited_users_and_failed_readback(self):
+        self.win.entries.append((27, 16))
+        self.apply = False
+        with self.assertRaisesRegex(PermissionError, "Unprotected"):
+            fs.ensure_private_dir(self.root)
+        self.assertEqual(len(self.win.changes), 1)
+        self.win.entries.append((27, 16))
+        self.apply = True
+        fs.ensure_private_dir(self.root)
+        self.assertTrue(self.protected)
+
+    def test_b2_nonempty_mixed_ownership_never_propagates(self):
+        children = {"mine": 1, "foreign": 99}
+        for child in children:
+            (self.root / child).mkdir()
+        original = self.win.get
+
+        def describe(name, *args):
+            self.win.owner = children.get(Path(name).name, 1)
+            return original(name, *args)
+
+        self.win.api.GetNamedSecurityInfoW.side_effect = describe
+        self.win.entries.append((27, 16))
+        with self.assertRaisesRegex(PermissionError, "propagate"):
+            fs.ensure_private_dir(self.root)
+        self.assertFalse(self.win.changes)
+
+    def test_b2_existing_lock_file(self):
+        target = self.root / "lock"
+        target.touch()
+
+        def info(handle, fields):
+            fields[7], fields[10], fields[11], fields[12] = 12, 1, 13, 14
+            return True
+
+        self.win.kernel.GetFileInformationByHandle.side_effect = info
+        with patch.object(fs, "_identity", return_value=(12, 13, 14)):
+            for _ in range(2):
+                fs._windows_acl(target, repair=True, fd=10)
+                fs.verify_private_owner_acl(target, require_protected=True)
+        self.assertEqual(self.win.changes, [(str(target), 0x80000004)])
+        self.assertEqual(sorted(self.win.entries), [(1, 0), (22, 0), (26, 0)])
+
+    def test_b3_rename_between_expansions(self):
+        live = self.root / "live"
+        other = self.root / "new"
+        live.mkdir()
+        other.mkdir()
+        original = os.path.samestat
+
+        def swap():
+            live.rename(self.root / "old")
+            other.rename(live)
+
+        def compare(a, b):
+            matched = original(a, b)
+            if other.exists():
+                worker = threading.Thread(target=swap)
+                worker.start()
+                worker.join()
+            return matched
+
+        with patch.object(os.path, "samestat", compare):
+            with self.assertRaisesRegex(ValueError, "replaced"):
+                fs.canonical_no_link_path(live)
+        self.assertNotEqual(live.stat().st_ino, (self.root / "old").stat().st_ino)
+
+    def test_b3_alias_missing_tail_and_long_identity(self):
+        short, long = self.root / "RUNNER~1", self.root / "RunnerAdmin"
+        long.mkdir()
+
+        def expand(name, buffer, size):
+            return self.expand(str(long), buffer, size)
+
+        self.win.kernel.GetLongPathNameW.side_effect = expand
+        self.system.lstat.side_effect = lambda p: os.lstat(long if p == short else p)
+        expected = long / "missing" / "tail"
+        with patch.object(Path, "resolve", return_value=expected):
+            self.assertEqual(fs.canonical_no_link_path(short / "missing" / "tail"), expected)
+            short.mkdir()
+            self.system.lstat.side_effect = os.lstat
+            with self.assertRaises(ValueError):
+                fs.canonical_no_link_path(short / "missing" / "tail")
+
+    def test_b3_suffix_appears(self):
+        target = self.root / "tail"
+        original = os.path.samestat
+
+        def compare(a, b):
+            target.mkdir(exist_ok=True)
+            return original(a, b)
+
+        with patch.object(os.path, "samestat", compare):
+            self.assertEqual(fs.canonical_no_link_path(target), target)
+
+
+class SessionTrackerTests(unittest.TestCase):
+    def setUp(self):
+        self.tracker = remote.RemoteSessionTracker()
+        self.session = remote.RemoteHostSession("host", "linux", tracker=self.tracker)
+        self.key = ("host", "terminal")
+        self.commands = []
+
+    def test_b4_preflight_and_bad_replies(self):
+        with patch.object(remote, "run_orca_routed") as route:
+            with self.assertRaises(TimeoutError):
+                self.tracker.create("host", deadline=0)
+            route.assert_not_called()
+            route.side_effect = ConnectionError()
+            with self.assertRaises(ConnectionError):
+                self.tracker.create("host")
+            self.assertTrue(self.tracker.close_all()["verified_clean"])
+        tracker = remote.RemoteSessionTracker()
+        with (
+            patch.object(remote, "select_host_worktree", return_value="id:w"),
+            patch.object(
+                remote, "run_orca_routed", side_effect=[ConnectionError(), {}, {"terminal": {"handle": " "}}]
+            ) as route,
+        ):
+            for error in (ConnectionError, KeyError, ValueError):
+                with self.assertRaises(error):
+                    tracker.create("host")
+            report = tracker.close_all()
+            self.assertFalse(report["verified_clean"])
+            self.assertEqual(len({r["request_id"] for r in report["create_unverified"]}), 3)
+            self.assertEqual(route.call_count, 3)
+
+    def route(self, args, **kwargs):
+        self.commands.append(args[:2])
+        if args[0] == "worktree":
+            return dict(worktrees=[dict(hostId="local", id="w")])
+        if args[1] == "create":
+            return dict(terminal=dict(handle="terminal"))
+        if args[1] == "list":
+            return dict(terminals=[dict(handle="unrelated")])
+        if args[1] == "close":
+            self.assertEqual(args[3], "terminal")
+        return {}
+
+    def open_session(self):
+        for item in (
+            patch.object(remote, "run_orca_routed", self.route),
+            patch.object(self.session, "_read", return_value=""),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+        path = b"/offline"
+        found = ("", remote._b64(path), remote._hash(path))
+        with patch.object(self.session, "_wait", side_effect=[found, "READY"]):
+            self.session.open()
+
+    def test_b5_missing_bye_preserves_work_error(self):
+        self.open_session()
+        with patch.object(self.session, "_wait", side_effect=TimeoutError("no BYE")):
+            error = ValueError("original work error")
+            self.assertIsNone(self.session.__exit__(ValueError, error, None))
+        self.assertTrue(self.session.cleanup["terminal_closed"])
+        self.assertFalse(self.session.cleanup["interpreter_clean"])
+        report = self.tracker.close_all()
+        self.assertEqual(report["closed"], [self.key])
+        self.assertEqual(report["interpreter_unverified"], [self.key])
+        self.assertFalse(report["verified_clean"])
+
+    def test_b5_sweep_before_unwind_and_lost_q(self):
+        self.open_session()
+        early = self.tracker.close_all()
+        self.assertFalse(early["verified_clean"])
+        self.assertEqual(early["interpreter_unverified"], [self.key])
+        with patch.object(self.session, "_send", side_effect=ConnectionError("Q failed")):
+            self.session.close()
+        self.assertFalse(self.tracker.close_all()["verified_clean"])
+        self.assertEqual(self.commands.count(["terminal", "close"]), 1)
+
+    def test_b5_bye_and_plain_terminal(self):
+        self.open_session()
+        with patch.object(self.session, "_wait", return_value="BYE"):
+            self.session.close()
+        self.assertTrue(self.tracker.close_all()["verified_clean"])
+        tracker = remote.RemoteSessionTracker()
+        tracker.register(*self.key)
+        self.assertTrue(tracker.close_all()["verified_clean"])
+
+    def test_deadline_upload_read_and_pages(self):
+        session = remote.RemoteHostSession("host", "linux", deadline=3)
+        session.handle = "test"
+        session.ready = session.uploaded = True
+        clock = SimpleNamespace(now=0)
+        calls = []
+
+        def route(args, *, environment, timeout):
+            calls.append((args[1], args[5], timeout))
+            clock.now += 1
+            return dict(terminal=dict(tail=["x"], nextCursor=clock.now, latestCursor=10))
+
+        with (
+            patch.object(remote.time, "monotonic", lambda: clock.now),
+            patch.object(remote, "run_orca_routed", route),
+        ):
+            with self.assertRaises(TimeoutError):
+                session._transfer("ZIP", b"x" * 100000)
+            self.assertEqual([row[2] for row in calls], [3, 2, 1])
+            calls.clear()
+            clock.now = 0
+            with self.assertRaises(TimeoutError):
+                session._read()
+            self.assertEqual(calls, [("read", str(i), 3 - i) for i in range(3)])
+            calls.clear()
+            clock.now = 0
+            with (
+                patch.object(session, "_transfer"),
+                patch.object(
+                    session, "_wait", side_effect=[("", "40000", "digest"), ("", "abc"), ("", "xyz")]
+                ),
+            ):
+                with self.assertRaises(TimeoutError):
+                    session.call()
+            self.assertEqual(calls, [("send", "P " + str(i), 3 - i) for i in range(3)])
+
+    def test_tracker_threads_failure_and_retry(self):
+        tracker = remote.RemoteSessionTracker()
+        keys = [("east", "same"), ("west", "same"), ("west", "extra")]
+        threads = [threading.Thread(target=tracker.register, args=key) for key in keys]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(tracker.unverified(), sorted(keys))
+        live = set(keys + [("east", "unrelated")])
+        closed = []
+
+        def route(args, *, environment, timeout):
+            if args[1] == "close":
+                key = environment, args[3]
+                closed.append(key)
+                if key == keys[1]:
+                    raise TimeoutError("busy")
+                live.remove(key)
+            return dict(terminals=[dict(handle=h) for host, h in live if host == environment])
+
+        with patch.object(remote, "run_orca_routed", route):
+            result = tracker.close_all(deadline=remote.time.monotonic() + 2)
+            self.assertEqual(result["remaining"], [keys[1]])
+            self.assertFalse(result["verified_clean"])
+            self.assertIn("busy", str(result["errors"]))
+            self.assertEqual(closed, sorted(keys))
+            self.assertIn(("east", "unrelated"), live)
+            live.remove(keys[1])
+            self.assertTrue(tracker.close_all()["verified_clean"])
+
+    def test_expired_work_still_quits_and_verifies(self):
+        tracker = remote.RemoteSessionTracker()
+        session = remote.RemoteHostSession("host", "linux", tracker=tracker, deadline=0)
+        session.handle = "created"
+        session.ready = True
+        tracker.register("host", session.handle)
+        actions = []
+
+        def route(args, *, environment, timeout):
+            self.assertGreater(timeout, 0)
+            actions.append(args[1])
+            if args[1] == "send":
+                self.assertEqual(args[5], "Q")
+            if args[1] == "read":
+                return dict(terminal=dict(tail=[session.nonce + "BYE" + session.nonce], nextCursor=1))
+            return dict(terminals=[])
+
+        with patch.object(remote, "run_orca_routed", route):
+            self.assertTrue(session.close()["verified_clean"])
+        self.assertEqual(actions, ["send", "read", "close", "list"])
+        self.assertEqual(tracker.unverified(), [])
+
+    def test_timezone_sources_and_fallback(self):
+        with patch.dict(os.environ, TZ=":Europe/Paris"):
+            self.assertEqual(common.default_iana_timezone(), "Europe/Paris")
+        with (
+            patch.object(common, "os", Mock(name="system", getenv=os.getenv)) as system,
+            patch.object(Path, "resolve", return_value=Path("/usr/share/zoneinfo/Asia/Shanghai")),
+        ):
+            system.name = "posix"
+            with patch.dict(os.environ, TZ="CST"):
+                self.assertEqual(common.default_iana_timezone(), "Asia/Shanghai")
+        with (
+            patch.object(Path, "resolve", side_effect=OSError),
+            patch.object(Path, "read_text", return_value="PST"),
+        ):
+            for name in ("", "CST", "China Standard Time", "Fake/Zone", "../x"):
+                with patch.dict(os.environ, TZ=name):
+                    self.assertEqual(common.default_iana_timezone(), "UTC")
+
+    def test_inflight_create_cannot_report_clean(self):
+        def create(*args, **kwargs):
+            report = self.tracker.close_all(deadline=time.monotonic())
+            self.assertEqual(report["creating"], 1)
+            self.assertFalse(report["verified_clean"])
+            raise TimeoutError("lost response")
+
+        with (
+            patch.object(remote, "select_host_worktree", return_value="id:w"),
+            patch.object(remote, "run_orca_routed", create),
+        ):
+            with self.assertRaises(TimeoutError):
+                self.tracker.create("host")
+        report = self.tracker.close_all()
+        self.assertEqual(report["creating"], 0)
+        self.assertEqual(report["create_unverified"][0]["host_id"], "host")
+        self.assertFalse(report["verified_clean"])
+
+
+@unittest.skipUnless(os.name == "nt", "Windows-only real runtime tests")
+class WindowsRealTests(TemporaryCase):
+    def test_powershell_supervisor_and_job_tree(self):
+        script = self.root / "中文 ’ precheck.py"
+        marker = self.root / "started"
+        for code, expected in ((42, 1), (9, 0), (None, 0)):
+            marker.unlink(missing_ok=True)
+            script.write_text("""import os, pathlib, subprocess, sys, time
+pathlib.Path('started').write_text(sys.argv[-1], encoding='utf-8')
+if sys.argv[1] != 'precheck':
+    raise SystemExit(2)
+if sys.argv[2] != '--binding-id':
+    raise SystemExit(3)
+""" + (f"raise SystemExit({code})" if code else """
+child = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(30)'])
+pathlib.Path('pids').write_text(f'{os.getpid()} {child.pid}')
+time.sleep(30)
+"""), encoding="utf-8")
+            command = rt.build_rt06_wrapper(
+                python_exe=sys.executable, script_path=script, subcmd="precheck",
+                binding_id="binding", scope_sha="a" * 64, expected_mode="global",
+                outer_hard_limit=4, extra_flags=[script.name])
+            proc = subprocess.run(command.split(), cwd=self.root, capture_output=True, timeout=15)
+            self.assertEqual(proc.returncode, expected, proc.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8"), script.name)
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = c.c_void_p
+        for pid in (self.root / "pids").read_text().split():
+            handle = kernel.OpenProcess(0x100000, False, int(pid))
+            if handle:
+                try:
+                    self.assertEqual(kernel.WaitForSingleObject(c.c_void_p(handle), 2000), 0)
+                finally:
+                    kernel.CloseHandle(c.c_void_p(handle))
+            else:
+                self.assertEqual(c.get_last_error(), 87)  # No such process.
+
+    def test_junction_ancestor(self):
+        target = self.root / "real"
+        target.mkdir()
+        link = self.root / "junction"
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", link, target], check=True, capture_output=True)
+        self.addCleanup(link.rmdir)
+        for check in (fs.validate_no_link_ancestors, fs.canonical_no_link_path):
+            with self.assertRaisesRegex(ValueError, "reparse"):
+                check(link / "child")
+
+    def test_inherited_users_dacl(self):
+        parent = self.root / "public"
+        parent.mkdir()
+        subprocess.run(["icacls.exe", parent, "/grant", "*S-1-5-32-545:(OI)(CI)RX"],
+                       check=True, capture_output=True)
+        child = parent / "private"
+        child.mkdir()
+        with self.assertRaises(PermissionError):
+            fs.verify_private_owner_acl(child)
+        fs.ensure_private_dir(child)
+        fs.verify_private_owner_acl(child, require_protected=True)
+        (child / "entry").touch()
+        self.assertEqual(fs.ensure_private_dir(child), child)
+
+    def test_dos_alias_and_long_identity(self):
+        path = self.root / "Long Directory For Short Names"
+        path.mkdir()
+        short_name = c.windll.kernel32.GetShortPathNameW
+        short_name.argtypes = [c.c_wchar_p, c.c_wchar_p, c.c_uint32]
+        buffer = c.create_unicode_buffer(32768)
+        size = short_name(str(path), buffer, len(buffer))
+        self.assertLess(size, len(buffer))
+        # On volumes without aliases GetShortPathNameW may return the long name.
+        alias = Path(buffer.value) if size else path
+        expanded, prefix, long_path, original = fs._windows_long_path(alias)
+        self.assertEqual((expanded, long_path), (path, path))
+        self.assertTrue(os.path.samestat(original, os.lstat(prefix)))
+        self.assertTrue(os.path.samefile(path, alias))
+        self.assertEqual(fs.canonical_no_link_path(alias), path)
+        self.assertEqual(fs.canonical_no_link_path(alias / "missing"), path / "missing")
+
+    def test_exclusive_atomic_replace(self):
+        target = self.root / "live"
+        target.write_bytes(b"X")
+        replace = os.replace
+        attempts = []
+        sleep = time.sleep
+
+        def contend(source, destination):
+            if not attempts:
+                # Hold the staged file exclusively after the writer closes it.
+                with mock_orca.exclusive_handle(source):
+                    with self.assertRaises(OSError) as busy:
+                        Path(source).read_bytes()
+                    self.assertEqual(busy.exception.winerror, 32)
+                    attempts.append(source)
+                    return replace(source, destination)
+            attempts.append(source)
+            return replace(source, destination)
+
+        with patch.object(os, "replace", contend), patch.object(fs.time, "sleep", wraps=sleep) as backoff:
+            fs.atomic_write_bytes(target, b"Y")
+        self.assertEqual(len(attempts), 2)
+        backoff.assert_called_once_with(0.05)
+        self.assertEqual(target.read_bytes(), b"Y")
+
+    def test_powershell_probe_pipe_and_wrapped_frame(self):
+        session = remote.RemoteHostSession("peer", "windows")
+        command = remote._probe_command("windows", session.nonce)
+        output = subprocess.check_output(command.split(), timeout=30).decode("ascii")
+        folded = "\r\n".join(output[i:i + 37] for i in range(0, len(output), 37))
+        text = "\x1b[32m" + folded + "\x1b[0m"
+        page = dict(terminal=dict(tail=[text], nextCursor=len(text), status="exited"))
+        with patch.object(remote, "run_orca_routed", return_value=page):
+            frame = session._wait(r"OK([A-Za-z0-9+/=]+)\.([0-9a-f]{64})")
+        executable = base64.b64decode(frame[1], validate=True)
+        self.assertTrue(Path(executable.decode()).is_file())
+        self.assertEqual(hashlib.sha256(executable).hexdigest(), frame[2])

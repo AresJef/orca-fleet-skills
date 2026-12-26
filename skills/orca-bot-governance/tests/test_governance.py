@@ -4,7 +4,8 @@ from contextlib import nullcontext
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import errno
 import shutil
 import subprocess
 import sys
@@ -447,7 +448,7 @@ gov.main(["skills", "sync", "--apply", "--plan-file", sys.argv[2]])
         write(self.conf, dict(self.config, hosts=["away"]))
         self.pipe = Remote(home)
         self.start(patch.object(gov, "channel", side_effect=lambda *args: nullcontext(self.pipe)))
-        self.start(patch.object(gov, "target_list", return_value=[("away", "darwin", "alpha")]))
+        self.start(patch.object(gov, "target_list", return_value=[("away", sys.platform, "alpha")]))
 
     def sync_remote(self):
         result = approve("soul sync", gov.main("soul sync --bot alpha".split()))
@@ -542,3 +543,535 @@ gov.main(["skills", "sync", "--apply", "--plan-file", sys.argv[2]])
             self.assertEqual(first[2], revision)
             self.assertEqual(fetch.call_count, 3)
             self.assertEqual(fetch.call_args.args[1], "fixture")
+
+
+def signed(m, **changes):
+    result = dict(m, **changes)
+    result.pop("integrity", None)
+    result["integrity"] = fs.digest(result)
+    return result
+
+
+def interrupt(tx, case):
+    m = fs.history(tx)
+    prepared = signed(m, decision="prepared")
+    fs.atomic_write_json(fs.ledger_path(m), prepared)
+    if case != "split":
+        fs.atomic_write_json(fs.manifest_path(m), prepared)
+    live = Path(m["live_path"])
+    if case == "X":
+        if m["existed_before"]:
+            live.write_bytes(fs.read_bytes(fs.backup_path(m)))
+        else:
+            live.unlink()
+    elif case == "Z":
+        live.write_bytes(b"Z")
+    elif case == "bad":
+        fs.backup_path(m).write_bytes(b"bad")
+    elif case == "identity":
+        folder = Path(m["bot_dir"])
+        retired = folder.with_name(folder.name + "-retired")
+        folder.rename(retired)
+        shutil.copytree(retired, folder)
+        if (retired / "bot.json").exists():
+            (retired / "bot.json").unlink()
+    elif case == "missing":
+        fs.ledger_path(m).unlink()
+    elif case == "unrelated":
+        fs.atomic_write_json(fs.ledger_path(m), signed(prepared, plan_sha256="d" * 64))
+    return m
+
+
+class BrokenConnection(Remote):
+    def call(self, data):
+        msg = json.loads(zlib.decompress(base64.b64decode(json.loads(data)["compressed"])))
+        if msg["op"] == "apply" and msg["request"]["action"] == "sync":
+            super().call(data)
+            with patch.dict(os.environ, environment(self.home)):
+                self.record = interrupt(msg["request"]["tx_id"], self.case)
+            raise TimeoutError("lost after dispatch")
+        return super().call(data)
+
+
+class GovernanceRecoveryTests(unittest.TestCase):
+    def fresh(self):
+        c = GovernanceTests()
+        c.setUp()
+        self.addCleanup(c.doCleanups)
+        return c
+
+    def test_installed_agents(self):
+        self.fresh()
+
+        def cli(args, timeout):
+            return {
+                ("worktree", "list"): dict(worktrees=[]),
+                ("agent", "installed"): dict(agents=[dict(id="installed", name="Installed", default=True)]),
+            }[tuple(args)]
+
+        with (
+            patch.object(gov.remote, "resolve_orca_bin", return_value="offline"),
+            patch.object(gov.remote, "run_orca_routed", side_effect=cli),
+        ):
+            self.assertEqual(
+                gov.main(["setup", "scan", "--local-only"])["installed_providers"], ["installed"]
+            )
+
+    def test_bot_home_identity(self):
+        c = self.fresh()
+        root = c.bot.parent
+        c.bot.rename(root / "real")
+        write(c.bot / "bot.json", {"id": "another"})
+        write(root / "broken/bot.json", "{")
+        write(root / "empty/bot.json", {})
+        write(root / "scalar/bot.json", "null")
+        write(root / "file", "noop")
+        (root / "unrelated").mkdir()
+        write(c.home / "outside/bot.json", dict(id="alpha"))
+        (root / "symlink").symlink_to(c.home / "outside", target_is_directory=True)
+        (root / "linkfile").mkdir()
+        (root / "linkfile/bot.json").symlink_to(c.home / "outside/bot.json")
+        self.assertEqual(fs.bot_home("alpha"), root / "real")
+        with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+            fs.bot_home("missing")
+        write(c.bot / "bot.json", dict(id="alpha"))
+        with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+            fs.bot_home("alpha")
+
+    def test_remote_canary_order(self):
+        c = self.fresh()
+        write(c.conf, dict(c.config, hosts=["away"]))
+        for key in ("alpha", "beta"):
+            bot = c.home / "peer/.orca/bots" / key
+            write(bot / "bot.json", dict(id=key))
+            write(bot / "SOUL.md", document("old"))
+        pipe = Remote(c.home / "peer")
+        c.start(patch.object(gov, "channel", side_effect=lambda *args: nullcontext(pipe)))
+        c.start(
+            patch.object(
+                gov.remote,
+                "discover_hosts",
+                return_value=[dict(id="away", platform=sys.platform, needs_verification=False)],
+            )
+        )
+        c.start(patch.object(gov.remote, "list_host_bots", return_value=[dict(id="alpha"), dict(id="beta")]))
+        args = "rollout --host away --bot".split()
+        plan = gov.main(args + ["beta,alpha"])
+        self.assertEqual([r["bot_id"] for r in plan["targets"]], ["beta", "beta", "alpha", "alpha"])
+        self.assertEqual(approve("rollout", plan)["status"], "canary_verified")
+        for bad in ("beta,beta", "beta,missing"):
+            with self.assertRaises(ValueError):
+                gov.main(args + [bad])
+
+    def test_prepared_file_rescue(self):
+        for kind in ("config", "soul", "remote", "absent"):
+            for case in ("X", "Y", "split", "Z", "bad", "missing", "unrelated", "identity"):
+                if kind == "absent" and case not in ("X", "Y"):
+                    continue
+                with self.subTest(kind=kind, case=case):
+                    c = self.fresh()
+                    try:
+                        self.file_case(c, kind, case)
+                    finally:
+                        c.doCleanups()
+
+    def file_case(self, c, kind, case):
+        if kind == "remote":
+            c.remote_fixture()
+            c.pipe = BrokenConnection(c.pipe.home)
+            c.pipe.case = case
+            plan = gov.main("soul sync --bot alpha".split())
+            result = approve("soul sync", plan)
+            self.assertEqual(result["status"], "stopped", result)
+            m = c.pipe.record
+            self.assertEqual(c.pipe.writes, 1)
+        else:
+            if kind != "absent":
+                write(c.conf, c.config)
+            write(c.soul, document("old"))
+            if kind == "soul":
+                result = c.commit("soul sync", "--bot alpha")
+            else:
+                plan = c.cli("config apply --patch-stdin", data={"canary": False})
+                result = c.apply("config apply", plan)
+            m = interrupt(result["completed"][0]["tx_id"], case)
+        tx = m["tx_id"]
+        live = Path(m["live_path"])
+        old = fs.optional_bytes(live)
+        inode = live.stat().st_ino if live.exists() else None
+        c.health("blocked")
+        with self.assertRaises((ValueError, OSError, RuntimeError, subprocess.SubprocessError)):
+            gov.main(["config", "apply"])
+        with self.assertRaises((ValueError, OSError, RuntimeError, subprocess.SubprocessError)):
+            gov.main(["cleanup-backups", tx])
+        if case in ("Z", "bad", "missing", "unrelated", "identity"):
+            with self.assertRaises((ValueError, OSError, RuntimeError, subprocess.SubprocessError)):
+                gov.main(["rollback", tx])
+            self.assertEqual(fs.optional_bytes(live), old)
+            c.health("blocked")
+            if kind == "remote":
+                self.assertEqual(c.pipe.writes, 1)
+            return
+        plan = gov.main(["rollback", tx])
+        self.assertEqual(fs.optional_bytes(live), old)
+        if kind == "remote":
+            self.assertEqual(c.pipe.writes, 1)
+        if case == "Y" and kind == "soul":
+            live.write_bytes(b"Z")
+            self.assertEqual(approve("rollback", plan)["status"], "stopped")
+            self.assertEqual(live.read_bytes(), b"Z")
+            live.write_bytes(old)
+        result = approve("rollback", plan)
+        self.assertEqual(result["status"], "verified", result)
+        if case == "X" and inode:
+            self.assertEqual(live.stat().st_ino, inode)
+        if kind == "remote":
+            self.assertEqual(c.pipe.writes, 2)
+        self.assertEqual(fs.snapshot(live, m["kind"]), m["before"])
+        record = fs.read_json(c.state / "tx" / (tx + ".json"))
+        self.assertEqual(record["decision"], "rolled_back")
+        with patch.dict(os.environ, environment(c.pipe.home) if kind == "remote" else {}):
+            self.assertEqual(fs.history(tx), record)
+            self.assertEqual(fs.read_json(fs.ledger_path(record)), record)
+        c.health("absent" if kind == "absent" else "ready")
+
+    def test_cross_platform_manifests_and_lost_receipts(self):
+        c = self.fresh()
+        write(c.conf, c.config)
+        result = c.commit("skills sync", "--bot alpha --allow-two-step-swap")
+        original = fs.history(result["completed"][0]["tx_id"])
+        ctx = gov.state.runtime(SCRIPTS / "gov.py", None, str(c.home / "controller"))
+        for controller, target in (
+            ("darwin", "windows"),
+            ("linux", "win32"),
+            ("win32", "linux"),
+            ("win32", "darwin"),
+        ):
+            path_type = PureWindowsPath if target in ("windows", "win32") else PurePosixPath
+            root = path_type("D:/sandbox" if path_type is PureWindowsPath else "/srv/sandbox")
+            fields = ("bot_dir", "state_dir", "live_path", "old_path", "new_path")
+            paths = {k: str(root.joinpath(*Path(original[k]).relative_to(c.home).parts)) for k in fields}
+            m = signed(original, env_id="peer", platform=target, **paths)
+            keys = ("tx_id", "env_id", "platform", "bot_id", "kind")
+            base = {k: m[k] for k in keys}
+            tx = m["tx_id"]
+            request = dict(
+                base,
+                action="sync",
+                skill=m["skill"],
+                expected={k: m[k] for k in ("before", "after", "live_path", "changed")},
+            )
+            ledger = ctx.state_dir / "tx" / (tx + ".json")
+            for lost in (False, True):
+                peer = unittest.mock.Mock()
+                with patch.object(sys, "platform", controller), patch.object(gov, "rpc") as rpc:
+                    for action, receipt in (
+                        ("sync", m),
+                        ("rollback", signed(m, decision="rolled_back")),
+                        ("cleanup-backups", dict(tx_id=tx, decision="cleaned")),
+                    ):
+                        if action == "sync":
+                            item = request
+                        else:
+                            previous = fs.read_json(ledger)
+                            item = dict(
+                                base,
+                                action=action,
+                                expected=dict(integrity=previous["integrity"], live=previous["after"]),
+                            )
+                        checksum = m["plan_sha256"] if action == "sync" else "a" * 64
+                        if action == "cleanup-backups":
+                            peer.tx_status.return_value = dict(
+                                missing=True,
+                                tx_id=tx,
+                                cleanup=dict(integrity=previous["integrity"], plan_sha256=checksum),
+                            )
+                        else:
+                            peer.tx_status.return_value = dict(
+                                manifest=receipt, current=receipt["after" if action == "sync" else "before"]
+                            )
+                        rpc.side_effect = TimeoutError if lost else None
+                        rpc.return_value = receipt
+                        self.assertEqual(gov.apply_item(ctx, peer, item, checksum), receipt)
+                        if action != "cleanup-backups":
+                            self.assertEqual(fs.read_json(ledger), receipt)
+                    self.assertEqual(peer.tx_status.call_count, 3 if lost else 0)
+                    self.assertFalse(ledger.exists())
+            intent = dict(request, plan_sha256=m["plan_sha256"], previous=None)
+            for field in fields:
+                for bad in (
+                    "relative",
+                    "../bad",
+                    str(root / ".." / "bad"),
+                    "C:bad",
+                    "\\bad",
+                    "/bad" if path_type is PureWindowsPath else "C:\\bad",
+                ):
+                    with self.assertRaises(ValueError):
+                        gov.remote_manifest(signed(m, **{field: bad}), intent)
+                incomplete = dict(m)
+                del incomplete[field]
+                with self.assertRaises((KeyError, ValueError)):
+                    gov.remote_manifest(signed(incomplete), intent)
+            for key, value in (
+                ("platform", "bogus"),
+                ("platform", "win32" if target == "windows" else "windows"),
+                ("env_id", "elsewhere"),
+                ("bot_id", "beta"),
+                ("skill", "wrong"),
+                ("tx_id", "a" * 32),
+            ):
+                wrong = signed(m, **{key: value})
+                with self.assertRaises(ValueError):
+                    gov.remote_manifest(wrong, intent)
+                with patch.object(gov, "rpc", return_value=wrong), self.assertRaises(ValueError):
+                    gov.apply_item(ctx, peer, request, m["plan_sha256"])
+                unresolved = fs.read_json(ledger)
+                self.assertTrue(unresolved["remote_intent"])
+                peer.tx_status.return_value = dict(manifest=wrong, current=m["after"])
+                with self.assertRaises(ValueError):
+                    gov.reconcile(peer, ledger, unresolved)
+                self.assertEqual(fs.read_json(ledger), unresolved)
+                ledger.unlink()
+
+    def test_self_update_exhaustion(self):
+        for case in ("auto", "manual", "liveZ", "oldZ", "newZ", "warning"):
+            with self.subTest(case=case):
+                c = self.fresh()
+                try:
+                    self.self_case(c, case)
+                finally:
+                    c.doCleanups()
+
+    def self_case(self, c, case):
+        name = PACKAGE.name
+        live = c.bot / "skills" / name
+        new = c.home / name
+        shutil.copytree(PACKAGE, live)
+        runner = live / "scripts/_replace_self.py"
+        log = c.home / "attempts"
+        injection = f"""
+    with open({str(log)!r}, "a") as stream:
+        print(source.name,file=stream)
+    case={case!r}
+    if source.name=="new" or (source.name==".old" and case=="manual"):
+        if source.name=="new" and len(Path({str(log)!r}).read_text().splitlines())==7:
+            if case=="liveZ":
+                target.mkdir()
+                (target/"SKILL.md").write_bytes(b"Z")
+            if case in ("newZ","oldZ"):
+                (source.parent/("new" if case=="newZ" else ".old")/"SKILL.md").write_bytes(b"Z")
+        exc=OSError("busy")
+        exc.winerror=32
+        raise exc
+"""
+        text = (
+            runner.read_text()
+            .replace("    source.rename(target)", injection + "    source.rename(target)")
+            .replace("time.sleep(delay)", "pass")
+        )
+        if case == "warning":
+            text = text.replace("retry(helper.unlink)", 'raise OSError("busy cleanup")')
+        write(runner, text)
+        shutil.copytree(live, new)
+        write(new / "SKILL.md", "Y")
+        write(
+            c.bot / "config" / name / "config.json",
+            dict(skillSources=[dict(type="local", path=str(new), id="new")]),
+        )
+        script = live / "scripts/gov.py"
+        original = fs.package_at(live)
+        plan = c.cli("skills sync --target-self", script=script)
+        tx = plan["targets"][0]["tx_id"]
+        proc = subprocess.run(
+            [*PYTHON, script, "skills", "sync", "--apply", "--plan-file", plan["plan_file"]],
+            cwd=c.home,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(log.read_text().splitlines().count("new"), 6, proc.stderr)
+        pending = fs.KernelFileLock("bot", c.bot).path.with_suffix(".pending.json")
+        m = fs.history(tx)
+        old = Path(m["old_path"])
+        if case in ("auto", "warning"):
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["status"], "rolled_back")
+            if case == "warning":
+                self.assertIn("Helper cleanup warning", proc.stderr)
+        else:
+            self.assertEqual(proc.returncode, 1)
+            self.assertTrue(pending.exists())
+            self.assertEqual(m["decision"], "prepared")
+            c.cli("rollback", tx, rc=1)
+            if case != "manual":
+                slot = {"oldZ": old, "newZ": Path(m["new_path"]), "liveZ": live}[case]
+                self.assertEqual((slot / "SKILL.md").read_bytes(), b"Z")
+                if case == "newZ":
+                    old.rename(live)
+                    c.cli("rollback", tx, script=script, rc=1)
+                self.assertTrue(pending.exists())
+                return
+            self.assertEqual(log.read_text().splitlines().count(".old"), 6)
+            self.assertFalse(live.exists())
+            old.rename(live)
+            self.assertEqual(c.cli("setup scan --local-only", script=script)["config_state"], "blocked")
+            plan = c.cli("rollback --tx-id", tx, "--dry-run", script=script)
+            self.assertTrue(pending.exists())
+            self.assertEqual(c.apply("rollback", plan, script=script)["status"], "verified")
+        self.assertFalse(pending.exists())
+        self.assertEqual(fs.package_at(live), original)
+        final = fs.history(tx)
+        self.assertEqual(final["decision"], "rolled_back")
+        self.assertEqual(fs.read_json(fs.ledger_path(final)), final)
+        self.assertEqual(c.cli("setup scan --local-only", script=script)["config_state"], "ready")
+
+
+class CleanupRetryTests(unittest.TestCase):
+    def fresh(self):
+        c = GovernanceTests()
+        c.setUp()
+        self.addCleanup(c.doCleanups)
+        write(c.conf, c.config)
+        write(c.soul, document("old"))
+        return c
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory mode enforcement")
+    def test_cleanup_permission_retry(self):
+        for kind in (
+            "soul",
+            "controller_config",
+            "private_skill",
+            "target_self",
+            "remote_soul",
+            "remote_skill",
+        ):
+            with self.subTest(kind=kind):
+                c = self.fresh()
+                try:
+                    self.check_retry(c, kind)
+                finally:
+                    c.doCleanups()
+
+    def check_retry(self, c, kind):
+        remote = kind.startswith("remote")
+        script = SCRIPTS / "gov.py"
+        if remote:
+            c.remote_fixture()
+            write(c.remote_bot / "skills/tool/SKILL.md", "X")
+        if kind == "target_self":
+            c.self_update(None, False)
+            script = c.bot / "skills" / fs.PACKAGE / "scripts/gov.py"
+            tx = next(fs.backup_root().iterdir()).name
+        else:
+            if kind == "controller_config":
+                command = "config apply"
+                plan = c.cli("config apply --patch-stdin", data={"canary": False})
+            else:
+                command = "soul sync" if kind.endswith("soul") else "skills sync"
+                plan = gov.main(command.split() + ["--bot", "alpha"])
+            result = approve(command, plan)
+            self.assertEqual(result["status"], "verified", result)
+            tx = result["completed"][0]["tx_id"]
+
+        def preview():
+            if kind == "target_self":
+                return c.cli("cleanup-backups", tx, script=script)
+            return gov.main(["cleanup-backups", tx])
+
+        def apply(plan, rc):
+            if kind == "target_self":
+                return c.apply("cleanup-backups", plan, rc=rc, script=script)
+            return approve("cleanup-backups", plan)
+
+        with patch.dict(os.environ, environment(c.pipe.home)) if remote else nullcontext():
+            record = fs.history(tx)
+            root = fs.tx_root(tx)
+            parent = fs.backup_path(record).parent
+            ledger = fs.ledger_path(record)
+            receipt = fs.backup_root().parent / "cleanup-receipts" / (tx + ".json")
+        live = Path(record["live_path"])
+        expected = fs.snapshot(live, record["kind"])
+
+        def inventory():
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        original = inventory()
+        self.assertEqual(fs.read_json(ledger), record)
+        first = preview()
+        controller = c.state / "tx" / (tx + ".json")
+        if remote:
+            c.pipe.lost = True
+        for directory in (root, parent):
+            directory.chmod(0o500)
+        try:
+            for directory in (root, parent):
+                with self.assertRaises(PermissionError) as raised:
+                    (directory / "denied").touch(exist_ok=False)
+                self.assertEqual(raised.exception.errno, errno.EACCES)
+            failure = apply(first, 1)
+            self.assertEqual(failure["status"], "stopped", failure)
+            if not remote:
+                self.assertIn("Errno 13", failure["error"])
+            self.assertEqual(inventory(), original)
+            self.assertEqual(fs.read_json(ledger), record)
+            self.assertFalse(receipt.exists())
+            self.assertEqual(fs.snapshot(live, record["kind"]), expected)
+            if remote:
+                self.assertTrue(fs.read_json(controller)["remote_intent"])
+                self.assertEqual(c.pipe.writes, 1)
+                c.health("blocked")
+        finally:
+            for directory in (root, parent):
+                directory.chmod(0o700)
+        if remote:
+            c.pipe.lost = False
+        retry = preview()
+        self.assertEqual(retry["targets"][0]["tx_id"], tx)
+        if remote:
+            self.assertEqual(fs.read_json(controller), record)
+            self.assertEqual(c.pipe.writes, 1)
+            self.assertIn(tx, c.pipe.queries)
+        result = apply(retry, 0)
+        self.assertEqual(result["status"], "verified", result)
+        self.assertEqual(result["completed"][0]["decision"], "cleaned")
+        self.assertEqual(fs.snapshot(live, record["kind"]), expected)
+        self.assertFalse(root.exists())
+        self.assertFalse(ledger.exists())
+        if remote:
+            self.assertFalse(controller.exists())
+            self.assertEqual(c.pipe.writes, 2)
+            self.assertEqual(
+                fs.read_json(receipt), dict(integrity=record["integrity"], plan_sha256=retry["plan_sha256"])
+            )
+        self.assertEqual(c.cli("setup scan --local-only", script=script)["config_state"], "ready")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows-only real runtime tests")
+class WindowsGovernanceTests(unittest.TestCase):
+    def test_exclusive_handle_move_retry(self):
+        with patch.object(sys, "path", [str(PACKAGE.parents[1] / "tests"), *sys.path]):
+            import mock_orca
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "new"
+            target = Path(directory) / "live"
+            source.write_bytes(b"Y")
+            attempts = []
+
+            def move():
+                attempts.append(source)
+                if len(attempts) == 1:
+                    with mock_orca.exclusive_handle(source):
+                        with self.assertRaises(OSError) as busy:
+                            source.read_bytes()
+                        self.assertEqual(busy.exception.winerror, 32)
+                        helper.move(source, target)
+                else:
+                    helper.move(source, target)
+
+            with patch.object(helper.time, "sleep", wraps=helper.time.sleep) as backoff:
+                helper.retry(move)
+            backoff.assert_called_once_with(0.5)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(target.read_bytes(), b"Y")
+            self.assertFalse(source.exists())

@@ -94,3 +94,31 @@ class BaselineTests(unittest.TestCase):
         for invalid in (b'{"flag":true,}', b'{"flag":1,"flag":2}'):
             with self.assertRaises(ValueError):
                 baseline_ops.patch(invalid, {"flag": False}, False)
+
+    def test_quoted_tables_arrays_and_floats(self):
+        sys.path.insert(0, str(PACKAGE / "scripts"))
+        try:
+            from _fleet_ops import baseline_ops as baseline
+        finally:
+            sys.path.pop(0)
+        raw = b'flag = true # keep\r\n[projects."/work/demo"]\r\nargs = ["-y", "a,b", "demo"]\r\nempty = []\r\nscore = -0.25\r\n[a.\'b\'.c]\r\nx = [1.5, false, 2,]\r\n'
+        result, changes = baseline.patch(raw, {"flag": False}, True)
+        self.assertEqual(changes, ["flag"])
+        self.assertEqual(result, raw.replace(b"true", b"false"))
+
+        for bad in [
+            rb'["\q"]',
+            rb'a=["\uD800"]',
+            rb'a=["\q"]',
+            b'["\x01"]',
+            b"a=1\na=2",
+            b'[a]\n["a"]',
+            b"a=[1,\n2]",
+            b"a={x=1}",
+            b"a=[1,,3]",
+            b"a=01.5",
+            b"a=[1]\n[a.b]",
+            b'[a."b"]\n[a.b]',
+        ]:
+            with self.assertRaises(ValueError, msg=bad):
+                baseline.patch(bad, {"flag": True}, True)

@@ -1,4 +1,6 @@
 """Offline backup, supervision and standalone recovery contracts."""
+import base64
+import hashlib
 import builtins
 import contextlib
 import importlib.util
@@ -6,7 +8,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -41,41 +42,30 @@ def write(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
-def install_mock(home, db):
+def sensitive_files():
+    encoded = base64.b64encode(hashlib.sha256(b"9").digest()[:24]).decode()
+    hexadecimal = hashlib.sha256(b"1").hexdigest()[:40]
+    return {
+        "keys.yml": ("credentials:\n  repo: " + encoded).encode(),
+        "settings.json": json.dumps({"apiKeysByService": {"repo": encoded}}).encode(),
+        "webhook.env": ("export SIGNING_KEY=" + hexadecimal).encode(),
+        "data.json": ('{"repo":"' + encoded + '","repo":"org/name"}').encode("utf-16"),
+    }
+
+
+def suppressed_run(identifier):
+    return dict(id=identifier, status="skipped_precheck",
+                precheckResult=dict(startedAt=1000, completedAt=3000, exitCode=1, timedOut=False, error=None))
+
+
+def install_mock(db):
     state = mock_orca.scenario()
     state["hosts"] = state["hosts"][:1]
     state["bots"] = [dict(id=name, name=name) for name in ("alpha", "beta")]
     state["bot_ids"] = {"alpha": "alpha", "beta": "beta"}
     state["targets"] = dict(projectId="project", executionTargetId="target")
-    state["worktrees"][1].update(state["targets"])
-    env = mock_orca.install(db, state)
-    adapter = home / "adapter.py"
-    adapter.write_text(f"""import sys
-sys.path.insert(0, {str(MOCKS)!r})
-import mock_orca
-dispatch = mock_orca.dispatch
-
-
-def handle(state, args, fault):
-    if args[:2] == ["agent", "list"]:
-        return dict(agents=[dict(id="fixture", installed=True, available=True)])
-    if args[:2] == ["bot", "tools"]:
-        schema = dict(properties=dict(max_tokens=dict(type="integer")))
-        return dict(tools=[dict(name="summarize", parameters=schema)])
-    return dispatch(state, args, fault)
-
-
-mock_orca.dispatch = handle
-sys.exit(mock_orca.main())
-""", encoding="utf-8")
-    wrapper = Path(env["ORCA_CLI_COMMAND"])
-    command = [sys.executable, "-I", "-B", str(adapter)]
-    if os.name == "nt":
-        body = "@" + subprocess.list2cmdline(command) + " %*\n"
-    else:
-        body = '#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n'
-    wrapper.write_bytes(body.encode())
-    return env
+    state["targets"]["executionTargetType"] = "setup"
+    return mock_orca.install(db, state)
 
 
 class BackupTests(unittest.TestCase):
@@ -89,7 +79,7 @@ class BackupTests(unittest.TestCase):
                    TEMP=str(home), TMP=str(home), APPDATA=str(home / "app"),
                    LOCALAPPDATA=str(home / "local"), XDG_CONFIG_HOME=str(home / "cfg"),
                    XDG_STATE_HOME=str(home / "state"), ORCA_USER_DATA_PATH=str(home / "data"))
-        env.update(install_mock(home, self.db))
+        env.update(install_mock(self.db))
         environment = patch.dict(os.environ, env, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
@@ -128,6 +118,7 @@ class BackupTests(unittest.TestCase):
     def local(self, state):
         result = self.call("discover", "--local-only", rc=int(state == "blocked"))
         self.assertEqual(set(result), LOCAL_KEYS)
+        self.assertEqual(result["installed_providers"], ["fixture"])
         self.assertEqual(result["config_state"], state)
         self.assertEqual(bool(result["blocked_reason"]), state == "blocked")
 
@@ -311,6 +302,8 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(bundle["schemaVersion"], 2)
         self.assertEqual({name.split("/")[0] for name in files}, set(probe.ROOTS))
         self.assertEqual(json.loads(files["config/model.json"]), metadata)
+        calls = [row["args"][:4] for row in read(self.db)["calls"]]
+        self.assertIn(["bot", "tools", "--bot", "alpha"], calls)
         schema = bundle["tools"]["tools"][0]["parameters"]["properties"]
         self.assertEqual(schema["max_tokens"], {"type": "integer"})
 
@@ -447,11 +440,12 @@ class BackupTests(unittest.TestCase):
         pre = ["precheck", "--expected-mode", "global", "--binding-id", result["binding_id"],
                "--expect-scope-sha", result["scope_sha"]]
         ledger = read(self.last)
+        ledger["recent_receipts"][identifier] = [dict(ok=True, finished_at=2)]
         ledger["reconcile_cursors"][identifier] = "previous"
         write(self.last, ledger)
         for status, rc in [("running", 42), ("failed", 1)]:
             state = read(self.db)
-            state["runs"] = [dict(id="recent", status="completed"), dict(id="prior", status=status),
+            state["runs"] = [suppressed_run("recent"), dict(id="prior", status=status),
                              dict(id="previous", status="completed")]
             write(self.db, state)
             self.assertIs(self.call(*pre, rc=rc)["verified"], rc == 42)
@@ -467,15 +461,15 @@ class BackupTests(unittest.TestCase):
         self.assertTrue(self.call(*pre, rc=42)["verified"])
 
     def test_pagination_limit(self):
-        ledger = dict(reconcile_cursors={"job": "old"}, recent_receipts={})
+        ledger = dict(reconcile_cursors={"job": "old"}, recent_receipts={"job": [dict(ok=True, finished_at=2)]})
         alerts = []
         pages = []
 
         def page(argv):
-            self.assertEqual(argv[3:5], ["--limit", "20"])
+            self.assertEqual(argv[:6], ["automations", "runs", "--id", "job", "--limit", "20"])
             if pages:
-                self.assertEqual(argv[5:], ["--cursor", str(len(pages))])
-            rows = [dict(id=f"{len(pages)}-{n}", status="completed") for n in range(20)]
+                self.assertEqual(argv[6:], ["--cursor", str(len(pages))])
+            rows = [suppressed_run(f"{len(pages)}-{n}") for n in range(20)]
             pages.append(rows)
             return dict(runs=rows, nextCursor=str(len(pages)))
 
@@ -621,3 +615,99 @@ sys.exit(7)
             self.assertIs(row["enabled"], False)
         self.assertEqual(list(target.iterdir()), [target / "bot.json"])
         self.assertEqual(self.call(*command, script=script)["actions"], [])
+
+    def test_secret_context_and_public_coordinates(self):
+        for name, data in sensitive_files().items():
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "SECRET_DETECTED"):
+                probe.scan_bytes(name, data)
+        fields = dict(repo="AresJef/orca-bot-templates", ref=hashlib.sha1(b"revision").hexdigest(),
+                      hostMcpWorkspaceKey="12345678-90ab-cdef-abcd-123456789000")
+        probe.scan_bytes("public.json", json.dumps(fields).encode())
+        for key, value in fields.items():
+            with self.assertRaisesRegex(ValueError, "SECRET_DETECTED"):
+                probe.scan_bytes("private.json", json.dumps({"credentials": {key: value}}).encode())
+
+    def test_active_profile_index(self):
+        self.assertEqual(probe.active_profile(), "local-default")
+        index = self.home / "data/orca-profile-index.json"
+        write(self.alpha / "bot.json", dict(id="alpha", name="alpha", profileId="current"))
+        write(index, dict(activeProfileId="other"))
+        with self.assertRaisesRegex(ValueError, "BOT_IDENTITY_MISMATCH"):
+            probe.locate("alpha", "alpha")
+        index.write_bytes(b'{"activeProfileId":"other","activeProfileId":"current"}')
+        with self.assertRaises(ValueError):
+            probe.active_profile()
+        write(index, dict(activeProfileId="current"))
+        self.assertEqual(probe.locate("alpha", "alpha"), self.alpha)
+
+    def test_global_targets_and_default_zone(self):
+        self.configure()
+        state = read(self.db)
+        folder = dict(state["worktrees"][1], id="folder", identity=dict(key="alias"),
+                      projectId=None, projectHostSetupId=None, repoId="folder")
+        state["worktrees"].append(folder)
+        for flag, value in (("--repo", "repo"), ("--project", "project"), ("--workspace", "alias")):
+            state["automations"] = {}
+            if flag == "--workspace":
+                state["targets"] = dict(projectId=None, executionTargetId="local", executionTargetType="local")
+            write(self.db, state)
+            for pin in self.part.glob("schedule-*.json"):
+                pin.unlink()
+            with patch.dict(os.environ, TZ=":Europe/Paris"):
+                result = self.apply("schedule", "--provider", "fixture", flag, value, "--enable-after-verify")
+            self.assertEqual(result["receipt"]["status"], "enabled_verified")
+            self.assertEqual(result["options"]["timezone"], "Europe/Paris")
+            state = read(self.db)
+            commands = [c["args"] for c in state["calls"]]
+            self.assertIn(["agent", "installed"], [args[:2] for args in commands])
+            create = [args for args in commands if args[:2] == ["automations", "create"]][-1]
+            self.assertIn("--disabled", create)
+            if flag == "--workspace":
+                self.assertEqual(create[create.index(flag) + 1], "id:folder")
+
+    def test_supervisor_early_error_codes(self):
+        self.configure()
+        result = self.apply("schedule", "--provider", "fixture", "--workspace", "here", "--enable-after-verify")
+        args = ["precheck", "--expected-mode", "global", "--expect-scope-sha", result["scope_sha"], "--binding-id"]
+        self.assertEqual(self.call(*args, "bad", rc=1), dict(verified=False, error="BINDING_MISMATCH"))
+        with fs.KernelFileLock("run", self.root):
+            self.assertEqual(self.call(*args, result["binding_id"], rc=1), dict(verified=False, error="RUN_LOCK_BUSY"))
+
+    def test_precheck_window_and_failure_receipts(self):
+        row = suppressed_run("run")
+        receipt = dict(ok=True, finished_at=2)
+        self.assertTrue(engine.verified_run(row, [receipt]))
+        self.assertFalse(engine.verified_run(row, [receipt, receipt]))
+        for changes in (dict(exitCode=0), dict(timedOut=True), dict(error="failed"),
+                        dict(startedAt=2500), dict(completedAt=1500)):
+            invalid = dict(row, precheckResult=dict(row["precheckResult"], **changes))
+            self.assertFalse(engine.verified_run(invalid, [receipt]))
+        reported = dict(row, status="completed", precheckResult=dict(row["precheckResult"], exitCode=0))
+        self.assertTrue(engine.verified_run(reported, [dict(receipt, ok=False)]))
+        self.assertFalse(engine.verified_run(reported, []))
+
+    def test_static_file_and_directory_conflicts(self):
+        self.configure()
+        self.apply("backup")
+        folder = self.root / "latest/alpha"
+        before = read(self.table)["bots"]["alpha"]
+        for suffix in fs.CONFLICT_SUFFIXES:
+            for directory in (True, False):
+                with self.subTest(suffix=suffix, directory=directory):
+                    item = folder / ("copy" + suffix.upper() + "-device")
+                    witness = item / "payload" if directory else item
+                    witness.parent.mkdir(exist_ok=True)
+                    witness.write_bytes(b"unique")
+                    (self.bots / "beta/SOUL.md").write_bytes(item.name.encode())
+                    args = cli.parse(["backup", "--dry-run"])
+                    rc, plan = engine.main(args)
+                    self.assertEqual(rc, 10)
+                    self.assertEqual(plan["alerts"], [dict(code="MIRROR_SYNC_CONFLICT", slug="alpha")])
+                    rc, result = engine.main(cli.parse(["backup", "--apply", "--expect-plan-sha",
+                                                        plan["plan_sha256"]]))
+                    self.assertEqual((rc, result["collected"]), (10, ["beta"]))
+                    self.assertEqual(read(self.table)["bots"]["alpha"], before)
+                    self.assertEqual(witness.read_bytes(), b"unique")
+                    witness.unlink()
+                    if directory:
+                        item.rmdir()

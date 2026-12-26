@@ -30,12 +30,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Check committed copies before tests
         run: python -I -B tools/sync_shared.py --check --json
-      - name: Verify auditor and audit installed skill layouts
+      - name: Verify auditor, audit sources and smoke test standalone distributions
         shell: python -I -B {0}
         run: |
           import hashlib
           import os
           from pathlib import Path
+          import shutil
           import subprocess
           import sys
           import tempfile
@@ -43,7 +44,7 @@ jobs:
           revision = "dd83dbf020897105286a27e627bfd12e58c27b52"
           expected = "25e75eec045030d6831c523883e8a355b0053ae615654aebd6a2dd9a97e2c6a8"
           with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
-              git = ["git", "-C", folder, "-c", "core.autocrlf=false"]
+              git = ["git", "-C", folder, "-c", "core.autocrlf=false", "-c", "core.eol=lf"]
               subprocess.run([*git, "init"], check=True)
               subprocess.run([*git, "fetch", "--depth=1", "https://github.com/AresJef/agent-instruction-docs.git",
                               revision], check=True)
@@ -54,6 +55,44 @@ jobs:
               for package in ("orca-fleet-ops", "orca-bot-governance", "orca-bot-backup"):
                   subprocess.run([sys.executable, "-I", "-B", auditor, "--type", "skill", "--strict",
                                   Path("skills") / package / "SKILL.md"], check=True)
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as stage:
+                  for package, entry in (("orca-fleet-ops", "fleet_ops.py"),
+                                         ("orca-bot-governance", "gov.py"),
+                                         ("orca-bot-backup", "bot_backup.py")):
+                      root = Path(stage) / package
+                      shutil.copytree(Path("skills") / package, root, ignore=shutil.ignore_patterns("tests"))
+                      subprocess.run([sys.executable, "-I", "-B", auditor, "--type", "skill", "--strict",
+                                      root / "SKILL.md"], check=True, cwd=stage)
+                      subprocess.run([sys.executable, "-I", "-B", root / "scripts" / entry, "--help"],
+                                     check=True, cwd=stage)
+          # Exercise isolated restore_bot.py --help, --dry-run and byte-for-byte
+          # recovery from both latest and a compressed snapshot.
+          sys.path.insert(0, str(Path("tests").resolve()))
+          import unittest
+          from test_cross_package import DistributionTests
+
+          suite = unittest.TestSuite([DistributionTests("test_installed_backup_and_isolated_restore")])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not (result.wasSuccessful() and result.testsRun == 1 and not result.skipped):
+              raise SystemExit("Standalone restore smoke failed")
+      - name: Require real Windows runtime coverage
+        if: runner.os == 'Windows'
+        shell: python -I -B {0}
+        run: |
+          from pathlib import Path
+          import sys
+          import unittest
+
+          sys.path[:0] = [str(Path(folder).resolve()) for folder in
+                          ("tests", "skills/orca-bot-governance/tests")]
+          from test_shared_core import WindowsRealTests
+          from test_governance import WindowsGovernanceTests
+
+          for case in (WindowsRealTests, WindowsGovernanceTests):
+              suite = unittest.defaultTestLoader.loadTestsFromTestCase(case)
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not (result.wasSuccessful() and result.testsRun > 0 and not result.skipped):
+                  raise SystemExit(f"Missing or unsuccessful coverage in {case.__name__}")
       - name: Discover each suite independently and from the repository root
         shell: python -I -B {0}
         run: |

@@ -1,5 +1,6 @@
 """Installed combinations and kernel resources shared across package boundaries."""
 from contextlib import ExitStack
+import hashlib
 import itertools
 import json
 import os
@@ -224,3 +225,74 @@ gov.main(["skills", "sync", "--apply", "--plan-file", sys.argv[2], *sys.argv[3:]
         restored = b.call(*self.args, "--apply", "--expect-plan-sha", fresh["restore_plan_sha"],
                           script=self.restore)
         self.assertTrue(restored["applied"])
+
+
+class DistributionTests(Sandbox):
+    def test_installed_backup_and_isolated_restore(self):
+        case = self.fixture(backup.BackupTests)
+        case.configure()
+        for package, entry, _ in ENTRIES:
+            installed = case.alpha / "skills" / package.name
+            shutil.copytree(package, installed, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+            self.assertFalse((installed / "tests").exists())
+            settings = backup.read(next((installed / "assets").rglob("config.example.json")))
+            if package == gov.PACKAGE:
+                source = settings["templateSources"][0]
+                self.assertEqual(source["repo"], "AresJef/orca-bot-templates")
+                source["ref"] = hashlib.sha1(b"public revision").hexdigest()
+            backup.write(case.alpha / "config" / package.name / "config.json", settings)
+            subprocess.run([*PYTHON, installed / "scripts" / entry, "--help"],
+                           cwd=case.home, check=True, capture_output=True, timeout=30)
+        plan = case.call("backup", "--dry-run")
+        result = case.call("backup", "--apply", "--expect-plan-sha", plan["plan_sha256"])
+        for response in (plan, result):
+            self.assertEqual(response["alerts"], [])
+            self.assertEqual(response["collected"], ["alpha", "beta"])
+        expected = {p.relative_to(case.alpha): p.read_bytes() for p in case.alpha.rglob("*")
+                    if p.is_file() and p.relative_to(case.alpha).parts[0] in backup.probe.ROOTS}
+        script = case.home / "isolated/restore_bot.py"
+        script.parent.mkdir()
+        shutil.copyfile(case.root / "tools" / script.name, script)
+        subprocess.run([*PYTHON, script, "--help"], check=True, capture_output=True, cwd=script.parent)
+        for index, source in enumerate((case.root / "latest/alpha", case.archive("alpha"))):
+            target = case.home / f"restored-{index}"
+            command = ["--source", source, "--target", target]
+            plan = case.call(*command, "--dry-run", script=script)
+            self.assertFalse(target.exists())
+            result = case.call(*command, "--apply", "--expect-plan-sha", plan["restore_plan_sha"], script=script)
+            self.assertTrue(result["applied"])
+            actual = {p.relative_to(target): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+            self.assertEqual(set(actual), set(expected))
+            for name, content in expected.items():
+                self.assertEqual(actual[name], content, name)
+            self.assertEqual(list(script.parent.iterdir()), [script])
+
+    def test_sensitive_files_only_block_their_bot(self):
+        case = self.fixture(backup.BackupTests)
+        case.configure()
+        case.apply("backup")
+        before = backup.read(case.table)["bots"]["alpha"]
+        folder = case.alpha / "config"
+        folder.mkdir()
+        for name, data in backup.sensitive_files().items():
+            with self.subTest(name=name):
+                path = folder / name
+                path.write_bytes(data)
+                (case.bots / "beta/SOUL.md").write_bytes(name.encode())
+                plan = case.call("backup", "--dry-run", rc=10)
+                result = case.call("backup", "--apply", "--expect-plan-sha", plan["plan_sha256"], rc=10)
+                for response in (plan, result):
+                    self.assertEqual(response["alerts"], [dict(code="SECRET_DETECTED", slug="alpha")])
+                    self.assertEqual(response["collected"], ["beta"])
+                self.assertEqual(backup.read(case.table)["bots"]["alpha"], before)
+                self.assertEqual((case.root / "latest/beta/SOUL.md").read_bytes(), name.encode())
+                self.assertFalse((case.root / "latest/alpha/config" / name).exists())
+                for item in (case.root / "latest").rglob("*"):
+                    if item.is_file():
+                        self.assertNotIn(data, item.read_bytes())
+                for archive in (case.root / "snapshots").glob("*.tar.gz"):
+                    _, files = backup.fs.read_archive(archive)
+                    self.assertNotIn("config/" + name, files)
+                    for content in files.values():
+                        self.assertNotIn(data, content)
+                path.unlink()

@@ -1,9 +1,14 @@
 """Digest-bound public operations with a process-local offline Orca adapter."""
+from dataclasses import replace
+import io
+import sqlite3
+import threading
+import time
+from types import SimpleNamespace
 import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -18,6 +23,8 @@ MOCKS = PACKAGE.parents[1] / "tests"
 sys.path[:0] = [str(SCRIPT.parent), str(MOCKS)]
 try:
     import mock_orca
+    import fleet_ops
+    from _shared import _orca_remote as remote, _rt06 as rt, _fleet_fs as fs
     from _fleet_ops import patrol_setup as ops, state_tx as tx, skills_ops
 finally:
     del sys.path[:2]
@@ -36,45 +43,19 @@ def install(db):
     state = mock_orca.scenario()
     state["hosts"] = state["hosts"][:1]
     state["targets"] = dict(projectId="project", executionTargetId="target")
-    state["worktrees"][1].update(state["targets"], repoId="repo")
-    env = mock_orca.install(db, state)
-    adapter = db.parent / "adapter.py"
-    adapter.write_text(f"""import sys
-sys.path.insert(0, {str(MOCKS)!r})
-import mock_orca
-dispatch = mock_orca.dispatch
-
-
-def handle(state, args, fault):
-    if args[:2] == ["agent", "list"]:
-        return dict(agents=[dict(id="fixture")])
-    if args[:2] == ["skills", "installed"]:
-        return dict(skills=[dict(name="demo", sourceKind="home", sourceId="local")])
-    if args[:2] == ["plugin", "list"]:
-        return dict(plugins=[dict(key=k, version="1") for k in ("a", "b")])
-    if args[:2] == ["plugin", "update"]:
-        if args[2] == "b":
-            raise SystemExit(state.get("plugin_exit", 3))
-        return dict(updated=True)
-    if args[:2] == ["automations", "show"] and state.get("fault_after_enable"):
-        row = state["automations"][args[2]]
-        if row["enabled"]:
-            if state["fault_after_enable"] == "lost":
-                raise SystemExit(1)
-            row["agentId"] = "third"
-    return dispatch(state, args, fault)
-
-
-mock_orca.dispatch = handle
-sys.exit(mock_orca.main())
-""", encoding="utf-8")
-    command = [sys.executable, "-I", "-B", str(adapter)]
-    if os.name == "nt":
-        body = "@" + subprocess.list2cmdline(command) + " %*\n"
-    else:
-        body = '#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n'
-    Path(env["ORCA_CLI_COMMAND"]).write_bytes(body.encode())
-    return env
+    state["targets"]["executionTargetType"] = "setup"
+    data = db.parent / "data"
+    write(data / "orca-profile-index.json", dict(activeProfileId="current"))
+    database = data / "profiles/current/profile-state.db"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("CREATE TABLE profile_state_documents(domain TEXT, payload TEXT)")
+        connection.execute("INSERT INTO profile_state_documents VALUES ('settings', '{}')")
+        connection.commit()
+    finally:
+        connection.close()
+    return mock_orca.install(db, state)
 
 
 class FleetTests(unittest.TestCase):
@@ -140,6 +121,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(set(row), set("package install_mode config_path config_state blocked_reason "
                                        "os_platform host_timezone orca_available current_worktree "
                                        "existing_workspaces installed_providers".split()))
+        self.assertEqual(row["installed_providers"], ["fixture"])
         self.assertEqual(row["config_state"], expected)
         self.assertEqual(bool(row["blocked_reason"]), expected == "blocked")
 
@@ -244,6 +226,23 @@ class FleetTests(unittest.TestCase):
         self.assertIn("--disabled", calls[0])
         self.assertIn("--" + selector, calls[0])
         self.assertIn("--enabled", calls[2])
+
+    def test_rebind_after_retiring_old_state(self):
+        self.configure()
+        old = self.apply(*self.schedule)
+        previous = old["schedule"]["id"]
+        state = read(self.db)
+        self.assertFalse(state["automations"][previous]["enabled"])
+        relocated = self.home / "new-state"
+        command = [*self.schedule, "--state-dir", relocated, "--enable-after-verify"]
+        plan = self.call(*command, "--dry-run")
+        self.assertEqual(plan["retired_bindings"], [old["binding_id"]])
+        result = self.call(*command, "--apply", "--expect-plan-digest", plan["plan_digest"])
+        self.assertNotEqual(result["binding_id"], old["binding_id"])
+        self.assertNotEqual(result["scope_sha"], old["scope_sha"])
+        rows = read(self.db)["automations"]
+        self.assertEqual(rows[previous], state["automations"][previous])
+        self.assertTrue(rows[result["schedule"]["id"]]["enabled"])
 
     def test_global_project(self):
         self.global_create("project")
@@ -362,6 +361,89 @@ class FleetTests(unittest.TestCase):
         self.external(b"Y", "Path('sibling').write_bytes(b'Z')")
         self.assertEqual((self.entity.parent / "sibling").read_bytes(), b"Z")
 
+    def test_native_update_cli_contract(self):
+        self.entity.mkdir(parents=True)
+        (self.entity / "SKILL.md").write_bytes(b"X")
+        self.base["skills"] = [dict(name="demo", source="orca_bundled")]
+        self.configure(skills=True)
+        result = self.apply("skills-apply")
+        self.assertEqual(result["status"], "verified_committed")
+        self.assertEqual((self.entity / "SKILL.md").read_bytes(), b"Y")
+        calls = [item["args"] for item in read(self.db)["calls"] if item["args"][:2] == ["skills", "update"]]
+        self.assertEqual([args for args in calls if "--dry-run" not in args],
+                         [["skills", "update", "--skill", "demo", "--json"]])
+        self.assertIn("--dry-run", calls[-1])
+        for args in (["skills", "update", "--skill", "demo", "--apply"],
+                     ["skills", "update", "--all", "--expect-plan-digest", "fake"],
+                     ["bot", "tools", "fixture-bot"], ["automations", "runs", "job"]):
+            proc = subprocess.run([os.environ["ORCA_CLI_COMMAND"], *args, "--json"],
+                                  capture_output=True, timeout=10)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"Unknown command", proc.stderr)
+
+    def test_venv_git_drift(self):
+        self.venv_conflict("git")
+
+    def test_venv_mode_drift(self):
+        self.venv_conflict("mode")
+
+    def test_nested_venv_drift(self):
+        self.venv_conflict("nested")
+
+    def venv_conflict(self, case):
+        archive = self.home / "demo.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("SKILL.md", b"Y")
+            bundle.writestr("scripts/tool.py", b"pass\n")
+        self.base["skills"] = [dict(name="demo", source="zip", archive=str(archive),
+                                    sha256=hashlib.sha256(archive.read_bytes()).hexdigest())]
+        self.configure(skills=True)
+        (self.entity / ".venv").mkdir(parents=True)
+        (self.entity / "SKILL.md").write_bytes(b"X")
+        original = tx.image(self.entity)
+        # The verification subprocess observes the approved post-image before
+        # changing an unrelated part of the tree and reporting a failed check.
+        probe = self.home / "verify.py"
+        probe.write_text("""import json
+from pathlib import Path
+import sys
+
+home = Path(__file__).parent
+ledger = next(p for p in (home / "state/orca-fleet-ops/transactions").glob("*.json")
+              if json.loads(p.read_bytes())["decision"] == "pending")
+(home / "approved.json").write_bytes(ledger.read_bytes())
+case = sys.argv[1]
+if case == "mode":
+    path = Path("scripts/tool.py")
+    path.chmod(0o400)
+else:
+    path = Path(".git/info/exclude" if case == "git" else "scripts/.venv/Z")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"Z")
+(home / "changed").touch()
+raise SystemExit(1)
+""", encoding="utf-8")
+        spec = dict(rebuild=["{python}", "-I", "-B", "-m", "venv", "--without-pip", "{venv}"],
+                    verify=["{venv_python}", "-I", "-B", str(probe), case])
+        write(self.overlay, dict(localVenv={"demo": spec}))
+        result = self.apply("skills-apply", rc=3)
+        self.assertTrue((self.home / "changed").exists())
+        self.assertEqual(result["status"], "recovery_required")
+        approved = read(self.home / "approved.json")
+        ledger = self.record(approved)
+        record = read(ledger)
+        self.assertEqual(record["decision"], "pending")
+        self.assertEqual(record["post"], approved["post"])
+        self.assertNotEqual(record["post"]["0"], tx.image(self.entity))
+        self.assertEqual(tx.image(self.state / "backups" / ledger.stem / "0"), original)
+        if case == "mode":
+            path = self.entity / "scripts/tool.py"
+            self.addCleanup(path.chmod, 0o600)
+            self.assertFalse(path.stat().st_mode & 0o200)
+        else:
+            path = self.entity / (".git/info/exclude" if case == "git" else "scripts/.venv/Z")
+            self.assertEqual(path.read_bytes(), b"Z")
+
     def test_virtual_environment_failure_and_retention(self):
         self.configure(skills=True)
         env = self.entity / ".venv"
@@ -435,11 +517,10 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(batch()["code"], 2)
         self.assertEqual(batch(target_host="peer")["code"], 2)
         state = read(self.db)
-        state["hosts"][0]["hostId"] = "peer"
-        write(self.db, state)
+        request["host_anchor"] = dict(machineName="fixture", platform="darwin")
         preview = batch(target_host="peer")["result"]
         self.assertEqual(preview["target_host"], "peer")
-        state["hosts"][0]["hostId"] = "other"
+        state["hosts"][0]["machineName"] = "other"
         write(self.db, state)
         for target in scope:
             result = batch(target_host=target, op="commit", approval=preview["plan_digest"])
@@ -452,14 +533,11 @@ class FleetTests(unittest.TestCase):
         config = dict(self.base, skills=[dict(name="demo", source="orca_bundled")],
                       hosts=dict(selected=["local", "remote"], exclude=[]))
         write(self.active, config)
-        native = dict(planDigest="0" * 64, appVersion="1", skills=[
-            dict(name="demo", path=str(self.entity), expected_tree_sha256="a" * 64)])
-        peer = dict(code=0, result=dict(app_version="2", changes=[
-            dict(path=str(self.entity), expected=dict(expected_tree_sha256="b" * 64))]))
-        hosts = [dict(id="local", kind="local", platform="darwin"),
-                 dict(id="remote", kind="environment", platform="linux")]
+        anchor = dict(machineName="peer", platform="linux")
+        peer = dict(code=0, target_host="remote", result=dict(target_host="remote", host_anchor=anchor,
+                    bundled_digests={"demo": "b" * 64}, changes=[]))
+        hosts = [read(self.db)["hosts"][0], dict(id="remote", kind="environment", **anchor)]
         with patch.object(ops.remote, "discover_hosts", return_value=hosts), \
-                patch.object(ops.remote, "run_orca_cli_minimal", return_value=native), \
                 patch.object(ops, "dispatch", return_value=peer):
             rc, result = self.main("skills-apply", "--dry-run")
             self.assertEqual((rc, result["error"]), (2, "ORCA_APP_VERSION_SKEW"))
@@ -523,3 +601,514 @@ class FleetTests(unittest.TestCase):
         self.assertEqual((rc, result["status"]), (3, "recovery_required"))
         self.assertEqual(target.read_bytes(), b"Z")
         self.assert_clean_skills()
+
+
+ANCHOR = dict(machineName="peer-host", platform="darwin")
+LOCAL = dict(id="local", kind="local", **ANCHOR)
+PEER = dict(id="peer", kind="environment", **ANCHOR)
+WORK = dict(
+    id="work",
+    path="/work/folder",
+    branch="main",
+    identity=dict(key="alias"),
+    hostId="local",
+    projectId=None,
+    repoId="folder",
+    projectHostSetupId=None,
+)
+REPO = dict(id="work2", identity=dict(key="repo"), path="/work/repo", branch="main",
+            hostId="local", projectId="project", repoId="repo", projectHostSetupId="setup")
+SOURCES = [
+    dict(id=kind, name="demo", providers=["agent-skills"], sourceKind=kind, sourceLabel=kind, description="")
+    for kind in ("home", "plugin")
+]
+PATROL = SimpleNamespace(
+    precheck=True, mark_reported=False, binding_id=None, expect_scope_sha=None, expected_mode=None
+)
+
+
+def routed(args, **kwargs):
+    if args == ["agent", "installed"]:
+        return dict(agents=[dict(id="fixture", name="fixture", default=True)])
+    if args == ["worktree", "list"]:
+        return dict(worktrees=[WORK, REPO, dict(REPO, id="work3")], truncated=False)
+    raise RuntimeError("Forbidden route")
+
+
+class FleetContractTests(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        home = self.home = Path(sandbox.name).resolve()
+        env = dict(
+            {key: value for key, value in os.environ.items() if not key.startswith(("ORCA_", "XDG_"))},
+            USERPROFILE=str(home),
+            LOCALAPPDATA=str(home / "state"),
+            APPDATA=str(home / "cfg"),
+            XDG_STATE_HOME=str(home / "state"),
+            XDG_CONFIG_HOME=str(home / "cfg"),
+            HOME=str(home),
+            ORCA_USER_DATA_PATH=str(home / "data"),
+            ORCA_CLI_COMMAND=str(home / "no-real-cli"),
+            TMPDIR=str(home),
+        )
+        changes = patch.dict(os.environ, env, clear=True)
+        changes.start()
+        self.addCleanup(changes.stop)
+        self.ctx = tx.context(SimpleNamespace(config_dir=None, state_dir=None), SCRIPT)
+        self.config = ops.catalog("config.example")
+        self.config["modules"] = {k: False for k in self.config["modules"]}
+        self.md = home / ".agents/skills/demo/SKILL.md"
+        self.md.parent.mkdir(parents=True)
+        self.md.write_bytes(b"X")
+        self.args = SimpleNamespace(
+            provider="fixture",
+            workspace="alias",
+            bot=None,
+            bot_id=None,
+            repo=None,
+            project=None,
+            host=None,
+            project_id=None,
+            execution_target_id=None,
+            name="patrol",
+            timezone="UTC",
+            rrule="FREQ=DAILY",
+            enable_after_verify=False,
+        )
+
+    def cli(self, *args, data=None):
+        with (
+            patch.object(sys, "argv", ["fleet_ops.py", *args, "--json"]),
+            patch.object(sys, "stdin", io.StringIO(json.dumps(data))),
+        ):
+            return fleet_ops.main()
+
+    def native(self, kind="update", digest="1" * 64):
+        return dict(
+            executed=False,
+            scope="global",
+            planDigest=digest,
+            notInstalled=[],
+            plan=dict(
+                skills=[
+                    dict(
+                        name="demo",
+                        digest=fs.sha256_bytes(b"Y"),
+                        ops=[
+                            dict(path=str(self.md.parent), role="shared", kind=kind, cleanup=[]),
+                            dict(path=str(self.home / ".claude/skills/demo"), role="agent", kind="keep"),
+                        ],
+                    )
+                ]
+            ),
+        )
+
+    def test_M05_native_and_sources(self):
+        self.config["modules"]["skills"] = True
+        self.config.update(skills=[dict(name="demo", source="orca_bundled")], plugins=[dict(name="abc")])
+        tx.save(self.ctx.config_location, self.config)
+        calls = []
+
+        def invoke(argv, **options):
+            self.assertNotIn("ORCA_ENVIRONMENT", options["env"])
+            dry = "--dry-run" in argv
+            names = ["--all"] if "--all" in argv else ["--skill", "demo"]
+            self.assertEqual(
+                argv, ["fixture", "skills", "update", *names, *(["--dry-run"] if dry else []), "--json"]
+            )
+            calls.append(dry)
+            result = self.native("keep" if self.md.read_bytes() == b"Y" else "update")
+            if not dry:
+                self.assertEqual(calls[-2:], [True, False])
+                result["executed"] = True
+                self.md.write_bytes(b"Y")
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
+
+        with (
+            patch.object(remote, "resolve_orca_bin", return_value="fixture"),
+            patch.object(subprocess, "run", side_effect=invoke),
+            patch.object(skills_ops, "installed", return_value=SOURCES),
+            patch.object(skills_ops, "plugins", return_value=[dict(pluginKey="abc", version="1")]),
+            patch.object(remote, "discover_hosts", return_value=[LOCAL]),
+        ):
+            facts = ops.collect(self.config)
+            self.assertEqual(set(facts["sources"]["demo"]), {"home", "plugin"})
+            self.assertEqual(facts["plugins"], {"abc": "1"})
+            self.assertEqual(facts["bundled_pending"]["demo"], ["update"])
+            rc, preview = self.cli("skills-apply")
+            self.assertEqual(rc, 0, preview)
+            rc, result = self.cli("skills-apply", "--apply", "--expect-plan-digest", preview["plan_digest"])
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(calls.count(False), 1)
+            self.assertEqual(calls[-3:], [True, False, True])
+            self.assertEqual(self.md.read_bytes(), b"Y")
+            self.assertEqual(self.cli("skills-apply")[1]["changes"], [])
+        for field, value in (("path", "/unapproved"), ("kind", "skip"), ("cleanup", ["other"])):
+            bad = self.native()["plan"]["skills"][0]
+            bad["ops"][0][field] = value
+            with self.assertRaises(ValueError):
+                skills_ops.shared_targets({"demo": bad})
+        with (
+            patch.object(remote, "resolve_orca_bin", return_value="fixture"),
+            patch.object(subprocess, "run") as run,
+        ):
+            for code, obj in [(1, self.native()), (0, dict(ok=True, result=self.native()))]:
+                run.return_value = SimpleNamespace(returncode=code, stdout=json.dumps(obj).encode())
+                with self.assertRaises((RuntimeError, ValueError)):
+                    skills_ops.native_update(["demo"])
+
+    def test_M05_drift_skew_and_identity(self):
+        registration = dict(name="demo", source="orca_bundled")
+        plan = tx.Plan(self.ctx, "skills-apply")
+        plan.details["expected_trees"] = {}
+        item = self.native()["plan"]["skills"][0]
+        with patch.object(
+            skills_ops, "native_update", side_effect=[("1" * 64, {"demo": item}), ("2" * 64, {"demo": item})]
+        ) as native:
+            skills_ops.plan_bundled(plan, ["demo"], {"demo": registration})
+            with self.assertRaisesRegex(ValueError, "drift"):
+                plan.batch[0]()
+            self.assertEqual(native.call_count, 2)
+        self.config["hosts"]["selected"] = ["peer", "other"]
+        self.config["modules"]["skills"] = True
+        self.config["skills"] = [registration]
+
+        def dispatch(host, *args, **kwargs):
+            key = host["id"]
+            return dict(
+                code=0,
+                target_host=key,
+                result=dict(
+                    target_host=key,
+                    host_anchor=ANCHOR,
+                    changes=[],
+                    bundled_digests={"demo": ("a" if key == "peer" else "b") * 64},
+                ),
+            )
+
+        with (
+            patch.object(remote, "discover_hosts", return_value=[PEER, dict(PEER, id="other")]),
+            patch.object(ops, "dispatch", side_effect=dispatch),
+        ):
+            with self.assertRaisesRegex(ValueError, "ORCA_APP_VERSION_SKEW"):
+                ops.fleet_plan(self.ctx, "skills-apply", self.config)
+        with patch.object(remote, "discover_hosts", return_value=[LOCAL]):
+            request = dict(scope=["peer"], target_host="peer", host_anchor=ANCHOR)
+            self.assertEqual(ops.verified_host(request), "peer")
+            for anchor in (
+                None,
+                dict(ANCHOR, machineName=""),
+                dict(ANCHOR, machineName="other"),
+                dict(ANCHOR, platform="linux"),
+            ):
+                with self.assertRaises(ValueError):
+                    ops.verified_host(dict(request, host_anchor=anchor))
+        with patch.object(remote, "discover_hosts", return_value=[dict(LOCAL, machineName=" ")]):
+            with self.assertRaises(ValueError):
+                ops.verified_host(dict(request, host_anchor=dict(ANCHOR, machineName=" ")))
+        self.config["hosts"]["selected"] = ["peer"]
+        with (
+            patch.object(remote, "discover_hosts", return_value=[dict(PEER, machineName=None)]),
+            patch.object(remote, "run_orca_cli_minimal", return_value=ANCHOR) as name,
+        ):
+            hosts, _, gaps = ops.routes(self.config, deadline=time.monotonic() + 2)
+            self.assertFalse(gaps)
+            self.assertEqual(ops.host_anchor(hosts["peer"]), ANCHOR)
+            self.assertEqual(name.call_args.args[0], ["host", "name", "--environment", "peer", "--json"])
+
+    def test_M06_profile(self):
+        root = self.home / "data"
+        self.assertIn("local-default", ops.db_path().parts)
+        index = root / "orca-profile-index.json"
+        tx.save(index, dict(activeProfileId="one"))
+        db_path = ops.db_path()
+        self.assertEqual(db_path, root / "profiles/one/profile-state.db")
+        db_path.parent.mkdir(parents=True)
+        db = sqlite3.connect(db_path)
+        db.execute("CREATE TABLE profile_state_documents(domain TEXT, payload TEXT)")
+        db.execute(
+            "INSERT INTO profile_state_documents VALUES ('settings', ?)",
+            (json.dumps({"outer": {"inner": False}, "null": None}),),
+        )
+        db.commit()
+        db.close()
+        before = db_path.read_bytes()
+        self.assertEqual(
+            ops.settings(["outer.inner", "missing", "null"]),
+            {"outer.inner": False, "missing": {"status": "unset"}, "null": None},
+        )
+        self.assertEqual(db_path.read_bytes(), before)
+        read = tx.read
+
+        def switch(*args, **kwargs):
+            result = read(*args, **kwargs)
+            tx.save(index, dict(activeProfileId="two"))
+            return result
+
+        with patch.object(tx, "read", side_effect=switch), self.assertRaisesRegex(ValueError, "changed"):
+            ops.settings([])
+        with self.assertRaises(FileNotFoundError):
+            ops.settings([])
+        tx.save(index, dict(activeProfileId="../escape"))
+        with self.assertRaises(ValueError):
+            ops.db_path()
+        index.write_text('{"activeProfileId":"x","activeProfileId":"y"}')
+        with self.assertRaises(ValueError):
+            ops.db_path()
+
+    def test_M07_patch(self):
+        self.config["aiCliStates"] = {}
+        tx.save(self.ctx.config_location, self.config)
+        for draft in (
+            {"baselineValues": {"codex": {"features.apps": True}}},
+            {"aiCliStates": {"codex": "paused"}},
+        ):
+            rc, plan = self.cli("setup-apply", "--patch-stdin", data=draft)
+            self.assertEqual(rc, 0, plan)
+            rc, result = self.cli(
+                "setup-apply",
+                "--patch-stdin",
+                "--apply",
+                "--expect-plan-digest",
+                plan["plan_digest"],
+                data=draft,
+            )
+            self.assertEqual(rc, 0, result)
+            key = next(iter(draft))
+            self.assertEqual(tx.read(self.ctx.config_location)[key], draft[key])
+        for bad in (
+            {"unknown": 1},
+            {"external_command": {}},
+            {"localVenv": {}},
+            {"modules": {"ai_cli": 1}},
+            {"aiCliStates": {"bad": "active"}},
+            {"hosts": {"bad": []}},
+            {"baselineValues": {"codex": {"k": []}}},
+            {"baselineValues": {"codex": {"bad..key": True}}},
+            {"plugins": [{"name": "a", "unknown": 0}]},
+            {"examples": {"unknown": False}},
+            {"skills": [{"source": "local_only", "name": "a", "unknown": False}]},
+        ):
+            self.assertEqual(self.cli("setup-apply", "--patch-stdin", data=bad)[0], 2, bad)
+
+    def zip_case(self, when):
+        archive = self.home / "test.zip"
+        with zipfile.ZipFile(archive, "w") as out:
+            out.writestr("SKILL.md", b"Y")
+        self.config.update(
+            skills=[dict(name="demo", source="zip", archive=str(archive), sha256=fs.sha256_file(archive))]
+        )
+        self.config["modules"]["skills"] = True
+        tx.save(self.ctx.config_location, self.config)
+        original = skills_ops.apply_skills
+
+        def build(plan, config):
+            original(plan, config)
+            install = plan.actions[0]
+
+            def edit():
+                value = install()
+                self.assertEqual(self.md.read_bytes(), b"Y")
+                self.md.write_bytes(b"Z")
+                return value
+
+            def verify():
+                if when == "verify":
+                    self.md.write_bytes(b"Z")
+                raise ValueError("simulated postcheck failure")
+
+            if when == "rename":
+                plan.actions[0] = edit
+            plan.verify = verify
+
+        with (
+            patch.object(remote, "discover_hosts", return_value=[LOCAL]),
+            patch.object(skills_ops, "apply_skills", side_effect=build),
+        ):
+            rc, plan = self.cli("skills-apply")
+            self.assertEqual(rc, 0, plan)
+            rc, result = self.cli("skills-apply", "--apply", "--expect-plan-digest", plan["plan_digest"])
+        path = next((self.ctx.state_dir / "transactions").glob("*.json"))
+        record = tx.load_record(self.ctx, path)
+        if when == "rollback":
+            self.assertEqual(rc, 1, result)
+            self.assertEqual(record["decision"], "aborted")
+            self.assertEqual(self.md.read_bytes(), b"X")
+        else:
+            self.assertEqual(rc, 3, result)
+            self.assertEqual(self.md.read_bytes(), b"Z")
+            self.assertEqual(record["decision"], "pending")
+            self.assertNotEqual(record["post"].get("0"), tx.image(self.md.parent))
+            backup = tx.backup_path(self.ctx, path.stem, 0, None)
+            self.assertEqual((backup / "SKILL.md").read_bytes(), b"X")
+
+    def test_M10_rename(self):
+        self.zip_case("rename")
+
+    def test_M10_verify(self):
+        self.zip_case("verify")
+
+    def test_M10_rollback(self):
+        self.zip_case("rollback")
+
+    def test_M11_disabled_modules_before_routing(self):
+        for ids in (["peer"], ["local"], ["peer", "local"]):
+            self.config["hosts"]["selected"] = ids
+            with patch.object(ops, "routes") as routes, patch.object(ops, "dispatch") as send:
+                for command in ("skills-apply", "baseline-apply"):
+                    with self.assertRaisesRegex(ValueError, "disabled"):
+                        ops.fleet_plan(self.ctx, command, self.config)
+                routes.assert_not_called()
+                send.assert_not_called()
+
+    def test_M15_timeout_and_normal_cleanup(self):
+        self.config["hosts"]["selected"] = ["peer"]
+        tx.save(self.ctx.config_location, self.config)
+        cleanup_calls = []
+        event = threading.Event()
+
+        def close(tracker, *, deadline):
+            self.assertIs(threading.current_thread(), threading.main_thread())
+            self.assertGreater(deadline, time.monotonic())
+            cleanup_calls.append(tracker)
+            event.set()
+            return dict(
+                verified_clean=False,
+                creating=1,
+                remaining=[("peer", "terminal")],
+                errors=[dict(host_id="peer")],
+                create_unverified=[dict(host_id="peer")],
+                interpreter_unverified=[("peer", "terminal")],
+            )
+
+        def send(*args, **kwargs):
+            self.assertIn("deadline", kwargs)
+            self.assertEqual(json.loads(kwargs["stdin"])["host_anchor"], ANCHOR)
+            if slow:
+                event.wait(1)
+            return b'{"target_host":"peer"}'
+
+        with (
+            patch.object(remote, "discover_hosts", return_value=[PEER]),
+            patch.object(ops, "WORK_BUDGET", 0.08),
+            patch.object(remote, "run_memory_zip_dispatch", side_effect=send) as dispatch,
+            patch.object(remote.RemoteSessionTracker, "close_all", close),
+        ):
+            for slow in (True, False):
+                rc, report = ops.patrol(self.ctx, PATROL, self.config)
+                self.assertEqual(rc, 1, report)
+                reason = report["gaps"]["peer"]
+                self.assertEqual("timeout" in reason, slow)
+                for key in ("creating", "remaining", "errors", "create_unverified", "interpreter_unverified"):
+                    self.assertIn(key, reason)
+                self.assertIs(cleanup_calls[-1], dispatch.call_args.kwargs["tracker"])
+            self.config["modules"]["safety_baseline"] = True
+            with self.assertRaisesRegex(ValueError, "cleanup unverified"):
+                ops.fleet_plan(self.ctx, "baseline-apply", self.config)
+            self.assertEqual(len(cleanup_calls), 3)
+        self.config["modules"]["safety_baseline"] = False
+        with (
+            patch.object(remote, "discover_hosts", return_value=[PEER]),
+            patch.object(remote, "run_memory_zip_dispatch", side_effect=send),
+        ):
+            self.assertEqual(ops.patrol(self.ctx, PATROL, self.config)[0], 42)
+
+    def test_M15_preview_and_commit_tracking(self):
+        self.config["hosts"]["selected"] = ["peer"]
+        self.config["modules"]["safety_baseline"] = True
+        trackers = []
+        closed = []
+
+        def close(tracker, *, deadline):
+            self.assertIs(threading.current_thread(), threading.main_thread())
+            closed.append(tracker)
+            return dict(verified_clean=True)
+
+        def send(*args, **kwargs):
+            request = json.loads(kwargs["stdin"])
+            trackers.append(kwargs["tracker"])
+            self.assertGreater(kwargs["deadline"], time.monotonic())
+            result = dict(target_host="peer", host_anchor=ANCHOR, changes=[], plan_digest="e" * 64)
+            if request["op"] == "commit":
+                self.assertEqual(request["approval"], "e" * 64)
+                result.update(status="verified_committed", changed_any=True)
+            return json.dumps(dict(target_host="peer", code=0, result=result)).encode()
+
+        with (
+            patch.object(remote, "discover_hosts", return_value=[PEER]),
+            patch.object(remote, "run_memory_zip_dispatch", side_effect=send),
+            patch.object(remote.RemoteSessionTracker, "close_all", close),
+        ):
+            plan = ops.fleet_plan(self.ctx, "baseline-apply", self.config)
+            self.assertEqual(plan.after()[0], 0)
+        self.assertEqual(closed, trackers)
+        self.assertEqual(len(set(closed)), 2)
+
+    @patch.object(remote, "discover_hosts", return_value=[LOCAL])
+    @patch.object(remote, "run_orca_routed", side_effect=routed)
+    def test_P202_migration(self, *mocks):
+        old = self.ctx
+        python, script, sha = ops.boundary(old)
+        ownership = dict(workspaceMode="existing", workspaceId="work", agentId="fixture")
+        binding = tx.digest([sha, ownership, "local"])
+        flags = ["--config-dir", str(old.config_dir), "--state-dir", str(old.state_dir)]
+        command = rt.build_rt06_wrapper(
+            python_exe=python,
+            script_path=script,
+            subcmd=ops.SPEC.subcmd,
+            binding_id=binding,
+            scope_sha=sha,
+            expected_mode="global",
+            outer_hard_limit=60,
+            extra_flags=flags,
+        )
+        row = dict(ownership, id="retired", enabled=False, name="patrol", precheck=dict(command=command))
+        entry = dict(automation=row, decoded=rt.decode_rt06_wrapper(command))
+        tx.save(
+            old.state_dir / "bindings" / (binding + ".json"), dict(id=row["id"], scope_sha=sha, mode="global")
+        )
+
+        def schedule(ctx, inventory, pending=None):
+            plan = tx.Plan(ctx, "schedule-apply")
+            with patch.object(rt, "inspect_schedules", return_value=inventory):
+                ops.schedule(ctx, self.args, plan, self.config, pending or [])
+            return plan
+
+        new = replace(old, state_dir=self.home / "new-state")
+        config = self.home / "new-config"
+        for ctx in (new, replace(old, config_dir=config, config_location=config / "config.json")):
+            self.assertEqual(schedule(ctx, [entry]).details["retired_bindings"], [binding])
+        with patch.object(sys, "executable", str(self.home / "other-python")):
+            self.assertEqual(schedule(old, [entry]).details["retired_bindings"], [binding])
+        for inventory in (
+            [entry, entry],
+            [dict(entry, automation=dict(row, enabled=True))],
+            [dict(entry, decoded=None)],
+            [dict(entry, automation=dict(row, id="other"))],
+        ):
+            with self.assertRaises(ValueError):
+                schedule(new, inventory)
+        with self.assertRaises(ValueError):
+            schedule(old, [entry])
+        with self.assertRaises(ValueError):
+            schedule(new, [entry], [dict(intent=dict(binding_id=binding))])
+
+    def test_P205_cache(self):
+        barrier = threading.Barrier(3)
+        urls = ["https://example.invalid/" + str(i) for i in range(3)]
+
+        def network(url, **kwargs):
+            barrier.wait(2)
+            return dict(status=200, etag=url, data=b'{"ok":true}')
+
+        jobs = {url: lambda url=url: tx.fetch_json(self.ctx, url, set()) for url in urls}
+        with patch.object(tx.common, "http_fetch_url", side_effect=network):
+            results, gaps = ops.run_jobs(jobs, time.monotonic() + 4)
+        self.assertFalse(gaps)
+        self.assertEqual(len(results), 3)
+        cache = tx.read(self.ctx.state_dir / "http-cache.json")
+        self.assertEqual({k: v["etag"] for k, v in cache.items()}, {k: k for k in urls})
+        with patch.object(tx.common, "http_fetch_url", return_value=dict(status=304)) as network:
+            self.assertEqual(tx.fetch_json(self.ctx, urls[0], set()), {"ok": True})
+            self.assertEqual(network.call_args.kwargs["etag"], urls[0])
