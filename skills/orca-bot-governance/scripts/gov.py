@@ -275,6 +275,9 @@ def reconcile(session, ledger, intent):
         intent["integrity"] = fs.digest(intent)
         fs.atomic_write_json(ledger, intent)
         return result
+    if intent["action"] == "cleanup-backups":
+        # Cleanup targets the historical backup, even when another Bot now owns the path.
+        fs.require(result == previous, "Remote backup manifest changed")
     else:
         wanted = result["after" if result["decision"] == "committed" else "before"]
         fs.require(status["current"] == wanted or (previous and status["current"] == intent["expected"]["live"]),

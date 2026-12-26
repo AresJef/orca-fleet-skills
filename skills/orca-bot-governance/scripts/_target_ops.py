@@ -1134,9 +1134,10 @@ def rescue(req, own_id, apply, lock):
     if cleanup:
         image["offline"] = not bot.exists()
         if not image["offline"] and m["kind"] != "controller_config":
-            image["offline"] = (not (bot / "bot.json").exists()
-                                or read_json(bot / "bot.json")["id"] != m["bot_id"]
-                                or m.get("bot_identity") != [bot.stat().st_dev, bot.stat().st_ino])
+            identity = bot.stat()
+            image["offline"] = (m.get("bot_identity") != [identity.st_dev, identity.st_ino]
+                                or not (bot / "bot.json").exists()
+                                or read_json(bot / "bot.json")["id"] != m["bot_id"])
     if recovering:
         image.update(swap=swap_state(m, current), pending=pending)
         ledger = ledger_path(m)
