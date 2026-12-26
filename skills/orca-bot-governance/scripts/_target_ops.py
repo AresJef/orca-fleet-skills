@@ -276,18 +276,29 @@ def verify_private_owner_acl(path, *, require_protected=False):
 
 def ensure_private_dir(path):
     path = canonical_no_link_path(path)
-    try:
-        path.mkdir(mode=0o700, parents=True)
-        created = True
-    except FileExistsError:
-        if not path.is_dir():
-            raise
-        created = False
-    if os.name == "nt":
-        _windows_acl(validate_no_link_ancestors(path), repair=True, created=created)
-    verify_private_owner_acl(path, require_protected=True)
-    if os.name != "nt" and stat.S_IMODE(os.lstat(path).st_mode) != 0o700:
-        os.chmod(path, 0o700)
+    missing = []
+    for step in (path, *path.parents):
+        try:
+            os.lstat(step)
+            break
+        except FileNotFoundError:
+            missing.append(step)
+
+    # Protect each new parent while empty, before creating its first child.
+    # An existing target still needs verification and possible repair.
+    for step in reversed(missing or [path]):
+        try:
+            step.mkdir(mode=0o700)
+            created = True
+        except FileExistsError:
+            if not step.is_dir():
+                raise
+            created = False
+        if os.name == "nt":
+            _windows_acl(validate_no_link_ancestors(step), repair=True, created=created)
+        verify_private_owner_acl(step, require_protected=True)
+        if os.name != "nt" and stat.S_IMODE(os.lstat(step).st_mode) != 0o700:
+            os.chmod(step, 0o700)
     return path
 
 
