@@ -16,6 +16,7 @@ from _shared import _fleet_common as common, _orca_remote as remote, _rt06 as rt
 
 run = remote.run_orca_routed
 digest = common.compute_plan_sha256
+ACTIVE_RUN_STATES = ("running", "queued", "pending", "in_progress")
 
 
 def gate(args, plan):
@@ -140,7 +141,7 @@ def setup(ctx, args):
                     fs.require(row["enabled"] is False, "STOP_OLD_SCHEDULE_FIRST")
                     runs = run(["automations", "runs", row["id"], "--limit", "20"])
                     fs.require(not runs.get("nextCursor") and not any(
-                        entry.get("status") in ("running", "queued") for entry in runs["runs"]),
+                        entry.get("status") in ACTIVE_RUN_STATES for entry in runs["runs"]),
                         "OLD_ROOT_BUSY")
         fs.require(digest(config.views(ctx, patch)) == digest(views), "PLAN_CHANGED")
         current_state, current_table = storage.inspect(root, config.writer(ctx))
@@ -498,7 +499,7 @@ def reconcile(identifier, ledger, alerts):
                 if newest:
                     cursors[identifier] = newest
                 return
-            if row.get("status") in ("running", "queued", "pending", "in_progress"):
+            if row.get("status") in ACTIVE_RUN_STATES:
                 # Descending history: only rows older than the oldest open run
                 # belong to a contiguous settled interval above the cursor.
                 newest = None

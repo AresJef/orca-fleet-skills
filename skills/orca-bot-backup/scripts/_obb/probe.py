@@ -348,27 +348,48 @@ CREDENTIAL_KEY = re.compile(
     r"(?:password|passwd|secret|api[_-]?key|access[_-]?key|token|credential)s?$", re.I)
 
 
-def scan_json(text):
-    # Inspect every pair before conversion to a dict, including duplicate keys.
-    def inspect_pairs(pairs):
-        for key, value in pairs:
-            if sensitive(key) or (CREDENTIAL_KEY.search(key) and value is not None and value != ""):
-                raise ValueError("SECRET_DETECTED")
-        return dict(pairs)
+TOKEN_COUNT = re.compile(
+    r"(?:max(?:input|output|completion|context)?|prompt|completion|input|output|total|"
+    r"context|budget|thinking|cached|reasoning)tokens")
 
+
+def token_metadata(name, value):
+    if name == "tokens" and isinstance(value, tuple):
+        return all(key in ("input", "output", "total", "cached", "reasoning")
+                   and type(count) is int and count >= 0 for key, count in value)
+    if not TOKEN_COUNT.fullmatch(name):
+        return False
+    if isinstance(value, tuple):
+        return any(key == "type" and kind in ("integer", "number") for key, kind in value)
+    return type(value) is int and value >= 0
+
+
+def scan_json(text):
+    # Tuples preserve every decoded object pair, including overwritten values.
+    # JSON arrays remain lists and inherit their enclosing credential scope.
     try:
-        value = json.loads(text.lstrip("\ufeff"), object_pairs_hook=inspect_pairs)
+        value = json.loads(text.lstrip("\ufeff"), object_pairs_hook=tuple)
     except json.JSONDecodeError:
         return
-    pending = [value]
+    pending = [(value, False)]
     while pending:
-        item = pending.pop()
-        if isinstance(item, dict):
-            pending.extend(item.values())
+        item, scope = pending.pop()
+        if isinstance(item, tuple):
+            for key, child in item:
+                if sensitive(key):
+                    raise ValueError("SECRET_DETECTED")
+                name = key.casefold().replace("_", "").replace("-", "")
+                # Count metadata still receives ordinary content checks and
+                # cannot cancel an enclosing credential field.
+                child_scope = scope
+                if CREDENTIAL_KEY.search(key) and not token_metadata(name, child):
+                    child_scope = True
+                pending.append((child, child_scope))
         elif isinstance(item, list):
-            pending.extend(item)
-        elif isinstance(item, str) and sensitive(item):
-            raise ValueError("SECRET_DETECTED")
+            pending.extend((child, scope) for child in item)
+        elif item is not None and type(item) is not bool and item != "":
+            if scope or isinstance(item, str) and sensitive(item):
+                raise ValueError("SECRET_DETECTED")
 
 
 def scan_bytes(rel_path, data, allowlist=()):

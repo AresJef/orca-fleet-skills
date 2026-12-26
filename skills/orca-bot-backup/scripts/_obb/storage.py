@@ -74,7 +74,7 @@ def inspect(root, writer, pending=None):
                and isinstance(table["hosts"], dict), "INVALID_STATUS")
     # A published WAL can have one damaged archive. Defer that entry's
     # validation to replay so other bots can still finish their own prune.
-    published = pending and pending.get("new_status") == table
+    published = pending and compute_plan_sha256(pending.get("new_status")) == compute_plan_sha256(table)
     names = set()
     for slug, record in table["bots"].items():
         slug_ok(slug)
