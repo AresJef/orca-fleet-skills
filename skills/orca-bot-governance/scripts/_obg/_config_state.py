@@ -130,10 +130,16 @@ def check_health(ctx):
         if not fs.validate_no_link_ancestors(directory).exists():
             continue
         fs.verify_private_owner_acl(directory)
-        for file in directory.iterdir():
+        for file in sorted(directory.iterdir(), key=lambda entry: entry.name):
             if directory == ctx.lock_root:
                 if re.fullmatch(r"bot_[a-f0-9]{16}\.pending\.json", file.name):
-                    raise ValueError("BOT_PENDING_INTENT_PRESENT: " + str(file))
+                    fs.validate_no_link_ancestors(file)
+                    fs.ensure_single_hardlink(file)
+                    try:
+                        record = fs.loads_strict_json(file.read_text(encoding="utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        record = {}
+                    raise fs.BotPendingIntentError(file, record if isinstance(record, dict) else {})
                 continue
             if directory == fs.backup_root():
                 record = fs.history(file.name)
