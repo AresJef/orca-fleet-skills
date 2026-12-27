@@ -1,6 +1,5 @@
 # <<<ORCA_FLEET_MANAGED:FLEET_FS_FRONT_START>>>
 import ctypes
-import errno
 import hashlib
 import json
 import os
@@ -375,9 +374,8 @@ class KernelFileLock:
                 try:
                     msvcrt.locking(self.fd, msvcrt.LK_LOCK if self.blocking else msvcrt.LK_NBLCK, 1)
                 except OSError as exc:
-                    if not self.blocking and exc.errno in (
-                        errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLOCK", 36)
-                    ):
+                    # Windows CRT EACCES, EAGAIN, EDEADLOCK
+                    if not self.blocking and exc.errno in (13, 11, 36):
                         raise BlockingIOError(exc.errno, "Lock is busy") from exc
                     raise
             else:
