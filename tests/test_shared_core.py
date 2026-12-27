@@ -513,8 +513,10 @@ class RemoteTests(TemporaryCase):
             remote.resolve_orca_bin({"ORCA_CLI_COMMAND": "missing"})
         which.assert_called_once_with("missing", path=None)
         with patch.object(sys, "platform", "linux"), patch.object(shutil, "which", return_value="/usr/bin/orca"):
-            with self.assertRaises(FileNotFoundError):
-                remote.resolve_orca_bin({"ORCA_TERMINAL_HANDLE": "x"})
+            with patch.object(os.path, "realpath", return_value="/usr/bin/orca") as realpath:
+                with self.assertRaises(FileNotFoundError):
+                    remote.resolve_orca_bin({"ORCA_TERMINAL_HANDLE": "x"})
+                realpath.assert_called_once_with("/usr/bin/orca")
 
     def test_conpty_and_scoped_cleanup(self):
         self.configure(ansi=True, wrap=True)
