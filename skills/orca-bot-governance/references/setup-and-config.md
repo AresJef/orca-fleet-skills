@@ -124,7 +124,7 @@ Bot 在维护者任务正文展示全单，附紧凑的 `Needs you` 卡，绑定
 
 可用安全相对路径 `subdir` 选子目录。模板根须有 `registry.json`，私包根须有 `SKILL.md` 或直接包含各有 `SKILL.md` 的包目录。
 多源模板重名时，`templateOverrides.<id>` 的 `from` 必须列全候选来源，`use` 从中指定唯一来源。如 `{"base":{"from":["official","local"],"use":"local"}}`。来源增减后重新核对，不能按注册顺序抢占。
-私包用 `exec_files` 列出要执行的包内相对路径，空数组明确表示无执行意图。用 `contract.requiredFiles` 列必备文件，`strictFileSet` 为真时只允许这组文件，`forbidGlobalCollision` 为真时禁止与全局包同名。
+私包用 `exec_files` 列出要执行的包内相对路径。省略该字段时继承来源树的可执行文件清单，显式设为 `[]` 才表示不赋予任何执行意图。用 `contract.requiredFiles` 列必备文件，`strictFileSet` 为真时只允许这组文件，`forbidGlobalCollision` 为真时禁止与全局包同名。
 
 **展示默认值。** 对照[配置样例](../assets/config.example.json)列出实际来源与范围，`_examples` 只作示例。
 默认 `hosts: ["local"]`、`defaultTemplate: "base"`、`templateOverrides: {}`、`skillSources: []`、`canary: true`、`minCliVersions: {}`。这意味着只选本机，未登记私包源或 CLI 版本下限，多 Bot 联合发布先试点。
