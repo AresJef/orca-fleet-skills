@@ -39,5 +39,7 @@
 
 已注册目标必须有包含合法 `name` 和 `id` 的 `bot.json`，本机 Orca CLI 必须可用。在上述预演命令中另加 `--automations-only`。该模式只核对和补建任务，`files` 为 0，不写五根，也不创建 `transaction` 事务目录。
 
-恢复器用本机 `list` 和逐单 `show` 核对同一 Bot。核对 `bot_id`、`actions` 与 `needs_review`，不得公开含提示正文的回执。带 `precheck`、必要字段不全或不符合 `runsIn=new` 和 `resultsTo=chat` 的任务留在 `needs_review` 人工复核。清单损坏或重名冲突时停步。
-已有匹配项保持不动，另核实际启用态。仅对缺失项按本次摘要获批实写，保留 `--automations-only`，由恢复器创建禁用单并逐单 `show` 验真。不手拼创建，不启用。中断可能已部分建成，先按原 ID 核对现网，再重新预演缺项。完成后报告已核实的禁用单和待复核项。
+恢复器用本机 `list` 和逐单 `show` 核对同一 Bot。核对 `bot_id`、`actions` 与 `needs_review`，不得公开含提示正文的回执。`needs_review` 仅筛选备份源中带 `precheck`、必要字段不全或不符合 `runsIn=new` 和 `resultsTo=chat` 的任务，交人工复核。清单损坏或重名冲突时停步。
+
+现网同名项只按 Bot ID、名称、提示、规则和时区匹配。即使 `actions` 和 `needs_review` 均为空，也须逐单用 `show` 另核实际启用态、`precheck`、会话方式 `runsIn` 和投递方式 `resultsTo`。新建后也按这四项复核回执。有差异交人工复核，不宣称完全匹配，不自动覆写。
+已有匹配项保持不动。仅对缺失项按本次摘要获批实写，保留 `--automations-only`，由恢复器创建禁用单并逐单 `show` 验真。不手拼创建，不启用。中断可能已部分建成，先按原 ID 核对现网，再重新预演缺项。完成后报告已核实的禁用单和待复核项。

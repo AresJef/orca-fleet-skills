@@ -37,7 +37,7 @@ metadata:
 | --- | --- |
 | 0 | 探态区分 `ready` 与 `absent`。`status` 只返回账本，预演核 `plan_sha256`，备份完成时无告警。 |
 | 0 | `setup-apply` 提交核 `verified_committed`。`schedule` 按回执区分 `enabled_verified` 和 `disabled_verified`。 |
-| 10 | 备份有告警，实写可能部分成功。逐条报告 `alerts`、`collected` 与 `verified_clean`，复跑 `status` 核实发布结果。 |
+| 10 | 备份预演或实写有告警。逐条报告 `alerts`、`collected` 与 `verified_clean`。预演仍须核对回执中的 `plan_sha256` 和告警清单。实写可能部分成功，仅实写后复跑 `status` 核实发布结果。 |
 | 42 | 只有受监督的 `precheck` 同时返回 `verified: true` 才可静默。手动 `backup --catchup-only` 当日已覆盖且无告警或待提交时，核 `shortcut: true`，向用户报告没有新增快照。 |
 | 1 | 失败或受阻。探态先查 `blocked` 的 JSON。`schedule --apply` 仍须读 `receipt`，区分 `disabled_reverted` 与 `outcome_unknown`。`precheck` 未满足静默条件必须告警。 |
 | 2 | argparse 参数语法错误，或遇 `PLAN_CHANGED`、`WRITER_CONFLICT`、`SLUG_CONFLICT`。停写核对参数、计划和归属，纠正后重新预演审批。 |

@@ -154,7 +154,8 @@ bot 仅走 `--bot` 目标，核名称、稳定 ID、新会话和聊天投递，�
 用 `setup-apply --patch-stdin --dry-run` 传入补丁，如 `{"backupRoot":"<绝对目录>","hosts":["local"]}`，首次从包内默认值补齐。单改留存可传 `{"retention":{"days":45}}`。也可用 `setup-apply --answers-file <私有输入绝对路径> --dry-run`。
 核对 `base_config`、`effective` 和 `backup_root_state`，按生效视图判断是否换根。比较 `previous_boundary` 和 `boundary`，边界包括规范化的 Python 和脚本路径、配置和状态目录、锁根、安装形态与安装身份、写者身份及 `backupRoot`，不含 `hosts`、`retention` 等业务策略。
 
-已有配置切换到不同的生效根时，`scope_boundary_changed` 与 `rebind_required` 均为真。先完成下列前三步，旧单未停或旧根仍忙时实写会被 `STOP_OLD_SCHEDULE_FIRST` 或 `OLD_ROOT_BUSY` 拦截。
+首次建根因无旧配置，`scope_boundary_changed=true`，但 `rebind_required=false`，无需停单重绑。
+仅更换已有配置的生效 `backupRoot` 时，两者均为真，须重绑。先完成下列前三步，旧单未停或旧根仍忙时实写会被 `STOP_OLD_SCHEDULE_FIRST` 或 `OLD_ROOT_BUSY` 拦截。
 按 S5 获批后保留参数和输入，把 `--dry-run` 换成 `--apply --expect-plan-sha <完整64位plan_sha256>`。核对 `verified_committed`、生效视图和 `status`，读回未完成时不得挂定时。
 
 ### 换 backupRoot 的五步闭环
@@ -169,7 +170,8 @@ bot 仅走 `--bot` 目标，核名称、稳定 ID、新会话和聊天投递，�
 
 全局安装可用 `schedule --provider <代理ID> --workspace <工作区ID> --timezone <时区> --enable-after-verify --dry-run`。
 Bot 私装用 `schedule --bot <名称> --bot-id <稳定ID> --timezone <时区> --enable-after-verify --dry-run`。
-主轮默认每日 06:00。补采另加 `--catchup-only` 独立预演，默认每日 18:00。可用 `--rrule` 指定规则。备份省略 `--timezone` 时默认取本机 IANA 时区，运维默认 UTC。按 S7 显式传入本机 IANA 时区以免歧义。
+主轮默认每日 06:00。补采另加 `--catchup-only` 独立预演，默认每日 18:00。可用 `--rrule` 指定规则。
+运维默认使用 `UTC`。备份按 S7 显式传入本机 IANA 时区。省略 `--timezone` 时会先探测本机时区，探测失败（如 Windows 未设合适的 `TZ`）则回退到 `UTC`。审批前核实预演计划中的 `options.timezone`。
 
 仅建禁用单时从预演起去掉 `--enable-after-verify`。定时禁带人工认领参数。核对预演返回的 `existing_id`、`enabled`、`scope_sha`、`binding_id`、`backup_root_state` 和 `writer_identity`。没有 ID 时不能凭 `enabled: false` 认定已有禁用单。只读核单、冲突或缺目标时，按共享 S7 用 `list` 和 `show` 核实。
 
