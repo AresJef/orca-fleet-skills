@@ -30,12 +30,15 @@
 
 ## 先查再选
 运行 `skills check --host <环境ID> --bot <BotID>`，确认 `checked`，逐项查看 `targets` 和未登记的已装包 `unregistered_installed`。未登记包只提示，不自动接管。
-按[配置向导](setup-and-config.md)「治理分节」核实来源。检查版本、子目录、忽略大小写后仍唯一的包名、文件哈希与 `exec_files`。仅核对来源元数据不能证明安装内容完整。
+按[配置向导](setup-and-config.md)「治理分节」核实来源。检查版本、子目录、忽略大小写后仍唯一的包名、文件哈希与 `exec_files`。
+
+对已登记包，`skills check` 按该包的预期来源内容（`after`）做引用校验（`R04`）。来源齐全但目标 Bot 实装目录缺文件时，仍可能返回 `status: checked`、`changed: true`。
+配置未登记任何私包且默认全查时，只列出当前已装包，不跑 `R04`。判断现网引用是否有效不能只看 `checked`，须核对 `before` 和 `changed`，查看现场文件或对同一目标运行 `soul check`。
 
 - 同步用 `skills sync --host <环境ID> --bot <BotID> --skill <名称> --dry-run`。只同步已登记包，核对必备文件、严格文件集和预期内容。
 - 卸载用 `skills uninstall --host <环境ID> --bot <BotID> --skill <名称> --dry-run`，必须明确指定单包。默认按卸载后的状态检查依赖。
 
-脚本默认对整份 `SOUL.md` 做引用校验（`R04`），包括区外正文、目录和文件，仅对识别出的执行引用检查 POSIX 执行位。按[SOUL 治理](soul-governance.md)「全文引用校验与复核」另核包名实际大小写，以及未确认识别的执行文件和权限。有缺口即停，不能只看返回状态。
+同步和卸载默认对整份 `SOUL.md` 做引用校验。按[SOUL 治理](soul-governance.md)「全文引用校验与复核」另核包名实际大小写，以及未确认识别的执行文件和权限。有缺口即停，不能只看返回状态。
 卸载前优先迁走引用。确需断开引用时，单列影响，再带 `--allow-referenced` 重新预演并审批。该例外会跳过本次全文引用校验。
 
 检查 `global_shadow_warning` 了解同名全局包是否会被遮蔽。合同禁止冲突时直接停。普通换包优先原子交换，Windows 可分两步改名。其他平台不支持原子交换时，须先明确接受 `live` 短暂缺席的风险，才加 `--allow-two-step-swap` 重演。

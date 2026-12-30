@@ -24,7 +24,7 @@ metadata:
 | 任务与附件 | 入口 | 操作边界 |
 | --- | --- | --- |
 | [首配与改配](references/setup-and-config.md) | `setup scan`、`config apply` | 只写外置主配置，覆盖层只读 |
-| [SOUL 治理](references/soul-governance.md) | `soul validate`、`soul check`、`soul sync`、`soul adopt`、`soul tag` | 自身 SOUL 只可检查，禁止写入和回滚（`SELF_SOUL_FORBIDDEN`） |
+| [SOUL 治理](references/soul-governance.md) | `soul validate`、`soul check`、`soul sync`、`soul adopt`、`soul tag` | 自身 `SOUL.md` 只可检查，禁止写入和回滚 |
 | [私包与自更新](references/private-skills.md) | `skills check`、`skills sync`、`skills uninstall` | 只动目标 Bot 私包，保全同名全局包 |
 | [联合发布](references/private-skills.md) | `rollout` | 单机逐 Bot 先私包后规则，默认多目标试点后暂停 |
 | [孵化](references/incubate-bot.md) | `orca bot create --offer` | 仅在 Bot 对话发起提议，首次接管另批 |
@@ -32,6 +32,8 @@ metadata:
 ## 执行契约
 仅人工点名时使用，支持的宿主禁用隐式触发。本包无定时任务。检查不改目标，写命令默认预演，过程中可能写私有计划、缓存或核账记录。
 调用、草稿和回答均不授予写权。没有预演入口时先停在计划清单，未经明确批准不得执行。
+全局安装时 `self_bot_id` 为空，脚本不会拦截自身 `SOUL.md` 的写入或回滚，不能凭探态推定有此保护。
+Bot 会话调用全局包时，Agent 须在请批前和执行前用自身稳定 ID 逐一核对所有 SOUL 写入和回滚目标（含 `rollout` 展开的全部目标）。命中自身或身份不明即停写。
 预演返回 `dry_run_ready` 后，核对 `plan_file` 指向的计划记录（PlanRecord），列出对象、动作、范围、差异、首次备份与恢复限制。
 展示 `plan_sha256` 前 12 位，将当次明确批准绑定到完整 64 位摘要及原计划文件。
 获批后复跑同一命令组与动作，仅带 `--apply --plan-file <p>` 和原有的 `--config`、`--state-dir` 路径覆盖。不得重传选择器、`--patch-stdin` 或其他选项。

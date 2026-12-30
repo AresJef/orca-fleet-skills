@@ -16,7 +16,10 @@
 只读校验允许模板把 `OVERLAY` 放在任意位置，目标比较仍须符合声明顺序。锚点残缺、嵌套、重名、区序或模板身份不符时停止同步。模板和写入前的目标须为 UTF-8 无 BOM，拒绝混合换行或孤立回车。
 
 对已标模板的目标运行 `soul check --host <环境ID> --bot <BotID> --template <模板ID> --sections all`。确认 `checked`，逐项比较 `targets` 的现值 `before`、预计值 `after`、差异 `changed` 与工具版本 `versions`。
-`minCliVersions` 为空时跳过版本检查，否则目标机 CLI 缺失或低于指定的 SemVer 下限就停。命中自身 `self_bot_id` 时仅可检查。
+`minCliVersions` 为空时跳过版本检查，否则目标机 CLI 缺失或低于指定的 SemVer 下限就停。
+
+自身 `SOUL.md` 仅可检查。私装时脚本从安装路径所属 Bot 的 `bot.json` 读取 `self_bot_id`，命中时拦截写入和回滚（`SELF_SOUL_FORBIDDEN`）。
+全局安装时 `self_bot_id` 为空，`ORCA_BOT_ID` 仅记入 `caller`，不会触发该拦截。调用 Bot 的 Agent 须按[主干执行契约](../SKILL.md)用自身稳定 ID 核对全部 SOUL 写入和回滚目标（含 `rollout` 展开的目标），命中自身或身份不明即停写。
 
 ### 全文引用校验与复核
 脚本的引用校验（报错前缀 `R04`）扫描整份预期 `SOUL.md`，包括受管区外的正文。对识别出的 `skills/<包名>[/<路径>]`，脚本检查私包是否存在，按文件清单精确匹配包内相对路径。目录引用以 `/` 结尾。
