@@ -93,10 +93,15 @@ Bot 在维护者任务正文展示全单，附紧凑的 `Needs you` 卡，绑定
 
 ### S7 第二拍逐单核对定时
 跳过无定时的治理包，继续已选的备份包。首配仅处理 S6 已批准、已读回且勾选定时的子集。
-预演前对照 S6 回执与磁盘生效视图，核对规范路径、根、写者、分包主机 ID 与例外、模式和实写后果。突出差异并重新确认。续开或回执丢失时完整展示现状，重新确认对象，不能凭数量或旧勾选推断。
+
+**只读核单无需先预演。** 普通核单、单改后核实现网状态、入口迁移核对旧启用态、换会话续开、原目标或回执不明时，都可直接查原环境。预演未返回当前 `enabled`、断线排障或换根前人工停单时，也按此路径核实。
+
+1. 按 S3 固定 CLI 与路由，在原环境本机运行 `orca automations list --environment local --json` 定位目标。已知唯一任务 ID 时可直接执行下一步。
+2. 逐单运行 `orca automations show <id> --environment local --json`，读回当前 `enabled`。对照原绑定逐字段核实归属，包括包、脚本、身份、`binding_id`、边界、模式、投递和时段。
+3. 仅核单时报告结果即止。无法核实就报未核实并停步，不把预演的启用意图当作现状，禁止用 `--apply` 探态。
 
 **先核存量，避免重复挂单。** 按 S3 固定 CLI 与路由。运维 `schedule-apply` 和备份 `schedule` 已通过包内 `_rt06.py` 自动清点、解码并核验存量定时。日常新建或续启只走这两个入口，禁止手拼 `automations create`，无需手写内联解码脚本。
-仅在断线排障或换根前人工停单时，在原环境的本机运行 `orca automations list --environment local --json`，逐单运行 `orca automations show <id> --environment local --json`。对照原绑定逐字段核实归属与启用态，包括包、脚本、身份、`binding_id`、边界、模式、投递和时段。
+预演前对照 S6 回执与磁盘生效视图，核对规范路径、根、写者、分包主机 ID 与例外、模式和实写后果。突出差异并重新确认。续开或回执丢失时完整展示现状，重新确认对象，不能凭数量或旧勾选推断。
 
 - 已启用且一致的单保持原状。只有唯一同源的单处于禁用状态时，才可重新验真，获批后沿用原 ID 续启。
 - 仅在确证缺失且没有未决冲突时预演补建。发现重复、第三值 Z、清点不全或归属不明时立即停手。
@@ -152,7 +157,10 @@ S4 一起确认四个模块是否都开启、是否每天只读巡检。默认�
 - 全局安装用 `schedule-apply --provider <代理ID> --workspace <工作区ID> --timezone <本机IANA时区> --enable-after-verify --dry-run`。
 - Bot 安装用 `schedule-apply --bot <名称> --bot-id <稳定ID> --timezone <本机IANA时区> --enable-after-verify --dry-run`。
 
-预演核对 `existing_id`、`binding_id`、`scope_sha`、目标与启用意图。按共享 S7 逐单审批，实写后对照 `schedule`、返回状态与现网读回。未决时按原绑定核账，不删除 bindings 绕过冲突。
+核对目标时，`schedule-apply --dry-run` 中的 `existing_id`、`binding_id` 和 `scope_sha` 用于识别任务和边界，`enable_after_verify` 仅表示本次请求意图。预演不返回存量单当前的 `enabled`。
+需要确认启用态时，按共享 S7 只读执行 `list` 和 `show`，已知唯一 ID 可直接 `show`。未能核实就停步，禁止用 `--apply` 探态。
+
+按共享 S7 逐单审批，实写后对照 `schedule`、返回状态与现网读回。未决时按原绑定核账，不删除 bindings 绕过冲突。
 
 ### 配完后另批两段迁移
 仅当 skills 已开启且生效范围恰为 local 时才可迁移。多机配置须另定本机方案，不自动缩组。若覆盖层遮蔽技能或迁移状态，先停下核实。

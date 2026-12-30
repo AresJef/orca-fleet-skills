@@ -14,7 +14,7 @@
   核实解释器与环境路径，验活不得调用付费模型。归档不搬运本地环境，重建失败要核对回退结果。
 - `external_command` 默认关闭。只读覆盖层须显式开启 enabled，给出完整 argv 和与登记完全一致的 affected_skills，每棵树都要锁定 `expected_tree_sha256`。
   单列可执行路径、参数后果和全部影响对象，拒绝 shell 拼接，脚本以 `shell=False` 执行。登记树外的副作用无法保证恢复。
-- 对 `orca_bundled` 核对原生计划和预期树。多机目标树不同且应用版本错位时，脚本报 `ORCA_APP_VERSION_SKEW` 并退出 2。先人工对齐落后机，再预演。
+- 对 `orca_bundled` 核对原生计划和预期树。同一项在多机的 `bundled_digests`（内置内容摘要）不一致时，更新预演报 `ORCA_APP_VERSION_SKEW` 并退出 2。另行核对实际 Orca App 版本号和哪台主机落后，人工对齐后再预演。
 - Windows 目录联接要求 NTFS。基线只改目录授权的目标项，按 `differences` 核对键与格式。结构有歧义、读取失败或无法保留格式时停止。
 - 插件逐项原生更新，不能自动退回旧版。原生命令退出 3 表示需要权限，本包映射为 2，当前项未改。列出 `updated`、`permission_required` 和未尝试项，重新授权前单列扩权后果。
   若超时、回执不明或结果为 `unknown`，本包退出 3。先人工核对实际安装状态，不重放整批。
