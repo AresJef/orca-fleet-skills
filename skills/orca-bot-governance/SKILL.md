@@ -1,38 +1,51 @@
 ---
 name: orca-bot-governance
-description: "用于校验和同步 Bot SOUL、私有技能、孵化与事务救援。Govern Bot rules and private skills, not for global skills or backups. 全局归 orca-fleet-ops，备份归 orca-bot-backup。套件高危写盘、配置、定时仅人工点名，调用本身不授权写盘。本包无定时。"
+description: "仅人工点名时手动校验、同步 Bot SOUL 与私有技能，支持孵化和事务救援。Bot SOUL and private skill checks, sync, incubation and recovery. Not for global skills or backups. 调用不授权写盘，无定时任务。全局技能归 orca-fleet-ops，备份归 orca-bot-backup。"
 metadata:
-  short-description: "手动校验、同步 Bot 规则与私包，支持孵化、回滚和清理。"
+  short-description: "手动校验和同步 Bot SOUL 与私有技能，支持孵化、回滚和清理。"
   version: "1.0.0"
 ---
 
 # Orca Bot 规则与私包治理
 
-先跳过 Windows 的 WindowsApps 假桩，macOS 无 CLT 跳过 `/usr/bin/python3`。验活 Python 3.9+ 绝对路径后才运行 `"<python>" -I -B "<skill-dir>/scripts/gov.py"`，下文省略此前缀。
-普通请求在解释器未验活时先读配置附件的第 0 步，验活后用 `setup scan --local-only` 核本包三态。已配直接办理，缺配转配置附件，blocked 停写核账。
-本包仅手动治理，零定时。显式 `rollback` 或 `cleanup-backups` 先于配置加载直达救援，不要求 ready。
+从注册安装根定位脚本。尚未验活 Python 3.9+ 时先读[配置向导](references/setup-and-config.md) S1，跳过 Windows 的 WindowsApps 假桩和 macOS 缺少 CLT 时的 `/usr/bin/python3`。
+固定已验活的解释器绝对路径。下文和附件的治理命令均接在 `"<python>" -I -B "<skill-dir>/scripts/gov.py"` 后。
 
-| 任务 | 入口 | 范围 |
-| --- | --- | --- |
-| 配置 | `setup scan`、`config apply` | 外置主配置与只读覆盖层 |
-| 规则 | `soul validate`、`soul check`、`soul sync`、`soul adopt`、`soul tag` | 动态分区模板，禁止写自身 SOUL.md |
-| 私包 | `skills check`、`skills sync`、`skills uninstall` | 目标 Bot 私有 skills，保全同名全局包 |
-| 联合发布 | `rollout` | 单机，先私包后规则，默认试点后暂停 |
+显式 `rollback` 或 `cleanup-backups` 在加载配置前直达[私包与救援](references/private-skills.md)「救援优先」，无需等到 `ready`。
+普通请求先运行 `setup scan --local-only`，按 JSON 的 `config_state` 分流。
+- `ready` 表示配置有效，直接办理原请求。
+- `absent` 时转配置向导 S2，先排除入口迁移，再决定是否首配。
+- `blocked` 即使退出 0 也要停写，报告 `blocked_reason` 并核账。
+- 若 `bot.json` 损坏等身份问题导致 `SELF_BOT_IDENTITY_CORRUPT`，脚本退出 1。立即停步，禁止降级为全局安装。
 
 ## 每阶段只读一份
-- 首配或单点改配读[来源与配置](references/setup-and-config.md)。
-- 模板、区段、接管与标记读[规则治理](references/soul-governance.md)。
-- 私包、联合发布、自更新及任何事务救援读[私包与救援](references/private-skills.md)。
-- 从创建提议到首次接管读[孵化](references/incubate-bot.md)。
+按当前任务选附件，切换阶段时重新选择。若对应附件缺失、与主干规则冲突或对象和状态有任何不明，停在受影响的动作前，报告缺口，不凭记忆猜参数或授权。
+
+| 任务与附件 | 入口 | 操作边界 |
+| --- | --- | --- |
+| [首配与改配](references/setup-and-config.md) | `setup scan`、`config apply` | 只写外置主配置，覆盖层只读 |
+| [SOUL 治理](references/soul-governance.md) | `soul validate`、`soul check`、`soul sync`、`soul adopt`、`soul tag` | 自身 SOUL 只可检查，禁止写入和回滚（`SELF_SOUL_FORBIDDEN`） |
+| [私包与自更新](references/private-skills.md) | `skills check`、`skills sync`、`skills uninstall` | 只动目标 Bot 私包，保全同名全局包 |
+| [联合发布](references/private-skills.md) | `rollout` | 单机逐 Bot 先私包后规则，默认多目标试点后暂停 |
+| [孵化](references/incubate-bot.md) | `orca bot create --offer` | 仅在 Bot 对话发起提议，首次接管另批 |
 
 ## 执行契约
-仅人工点名，支持的宿主禁隐式触发。检查不改目标，写命令默认预演，可能写私有计划、缓存或核账记录。
-核 PlanRecord 的对象、动作、范围、首备与限制，绑定完整 64 位 `plan_sha256`。调用、草稿和回答不授写权。
-逐次明批后同命令仅带 `--apply --plan-file <p>`，保留相同外置路径参数，禁止重传选择器或补丁。漂移重演。
-0 还要核 status 与逐项 decision，试点、退回不算全成。error 或 stopped 退 1，参数错误可退 2，停后项保留已完成项。
+仅人工点名时使用，支持的宿主禁用隐式触发。本包无定时任务。检查不改目标，写命令默认预演，过程中可能写私有计划、缓存或核账记录。
+调用、草稿和回答均不授予写权。没有预演入口时先停在计划清单，未经明确批准不得执行。
+预演返回 `dry_run_ready` 后，核对 `plan_file` 指向的计划记录（PlanRecord），列出对象、动作、范围、差异、首次备份与恢复限制。
+展示 `plan_sha256` 前 12 位，将当次明确批准绑定到完整 64 位摘要及原计划文件。
+获批后复跑同一命令组与动作，仅带 `--apply --plan-file <p>` 和原有的 `--config`、`--state-dir` 路径覆盖。不得重传选择器、`--patch-stdin` 或其他选项。
+现场漂移或改项必须重新预演并重新审批。按影响安排汇报详略，保留核验依据、阻塞和未决风险。
+
+| 退出码 | 如何处理 |
+| --- | --- |
+| 0 | 探态核对 `config_state`。其余命令核对 `status`，区分校验 `valid`、检查 `checked`、预演 `dry_run_ready` 和执行 `verified`，逐项读回 `completed` 中的 `decision`。 |
+| 0 | `canary_verified` 仅完成试点。`rolled_back` 表示自更新已退回，更新失败。`reconciled` 且 `targets` 为空仅表示核账结束，未执行新回滚。 |
+| 1 | `error` 或 `stopped` 时停写，保留已完成项。根据 `error` 和返回的 `unresolved` 逐项核账，不整批盲重跑。 |
+| 2 | 命令行解析器（argparse）拒绝了参数或子命令语法。核对命令后再运行。 |
 
 ## Gotchas
-- 用注册安装根与稳定 ID，坏 bot.json 不降级全局。改显示名、切状态目录都不能绕过物理 Bot 锁。
-- 备份、恢复和本包共用规范 Bot 目录锁，遇 pending 先按事务核账，不能删锁重试。
-- 本包自更新仅 `skills sync --target-self`，脚本同步执行准备与包外替换两步，准备完成不代表更新成功。
-- 默认可能命中全部配置主机与 Bot，先限定范围。远端按环境 ID 隔离，失联先追查原事务。
+- 用稳定 ID 确认目标。省略选择器可能命中全部配置主机和 Bot，预演前先限定范围。
+- 本包与备份、恢复按规范化的 Bot 目录共用物理锁。多锁顺序为 `run → bot → root`，改显示名或切换状态目录都不能绕过锁。
+- 遇到未结意图（`pending`）先按原事务核账，禁止删锁重试。远端按环境 ID 隔离，失联后不换环境重投。
+- 自更新只走 `skills sync --target-self`。脚本同步完成准备和包外替换两步，`prepared` 仅表示准备就绪。

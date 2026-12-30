@@ -102,25 +102,37 @@ Bot 在维护者任务正文展示全单，附紧凑的 `Needs you` 卡，绑定
 <!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_CORE_END>>> -->
 
 ## 治理分节
-仅手动，无定时。S7 跳过治理，继续已选的 backup。下列命令接 `gov.py`，自定义路径始终保留 `--config <config.json路径> --state-dir <目录>`。
+本包仅手动治理，无定时任务。联配时若还选了 `orca-bot-backup`，治理配置读回后继续备份配置。单包完成后按 S8 回[主干](../SKILL.md)续办原请求或结束。
+使用自定义路径时，所有治理命令始终保留原路径覆盖 `--config <config.json路径> --state-dir <目录>`。
 
 ### 四档配置
-1. 自动用 `setup scan --local-only` 核身份、配置、工作区与代理。队首 `setup scan` 返回 survey 和本机 bots ID，复用用 `setup scan --survey-stdin`。
-   不把 bots 混入投影。Bot 模式单独确认 self_bot_id，不能把当前 Bot 列为规则写入对象。
-2. 只必问模板来源。A 官方公开 orca-bot-templates（推荐），B 本地目录或 Git，C 双源。
-   官方 registry.json 当前仅两区 base，optionalSkills 只提示，不能据此推导可装私包。examples 排除。
-3. 选 B/C 才收模板路径或仓、引用和子目录。需要私包才问 skillSources 及可执行文件意图。
-   每源 id 唯一。type 为 local 用绝对 path，git 用本地仓绝对 path 与 ref，github 用公开 repo（owner/repo）与 ref。
-   可选 subdir 为安全相对路径。模板根需 registry.json，私包根需 SKILL.md 或含各包的直接子目录。
-   重名模板按 `templateOverrides.<id>` 锁全体来源与胜者，如 `{"base":{"from":["official","local"],"use":"local"}}`，不能按顺序猜。
-   私包可列 exec_files 的包内相对路径，空数组明确不赋执行意图。核 contract.requiredFiles、strictFileSet 与 forbidGlobalCollision。
-4. 透明列 hosts、defaultTemplate、canary、minCliVersions 与各来源。默认 base、私包源空、试点先行、版本下限空。
-   日后同步默认 `--sections all`，排除 OVERLAY 和 profile=custom。试点暂停适用于多 Bot rollout。
+
+**自动探态。** 用 `setup scan --local-only` 核实身份、配置、工作区与已装代理。治理排在队首时，用 `setup scan` 获取环境调查结果 `survey` 和本机 Bot ID 列表 `bots`。
+复用 S3 的调查结果时运行 `setup scan --survey-stdin`，仅传脱敏投影，不混入 `bots`。Bot 模式另核自身稳定 ID（`self_bot_id`），不得将自身列为 SOUL 写入对象。
+
+**必问模板来源。** 请维护者在 A 官方公开 `orca-bot-templates`（推荐）、B 本地目录或 Git、C 两者并用中选择。默认 `templateSources` 指向 `AresJef/orca-bot-templates` 的 `main`。
+官方 `registry.json` 当前提供 `base`，分为 `OVERLAY` 和 `BASE` 两区。`optionalSkills` 只提示可选能力，不能据此推导私包下载源。
+例如 `base` 仅在已安装时按需加载 `agent-instruction-docs`，未安装就沿用内置规则。`examples/` 既不作模板，也不作私包来源。
+
+**按需收集来源字段。** 选 B 或 C 时补齐模板源，需要私包时才收集 `skillSources`。每个来源在所属列表中使用唯一的 `id`，按 `type` 选择字段。
+
+| `type` | 来源与定位 |
+| --- | --- |
+| `local` | `path` 为本地目录绝对路径。 |
+| `git` | `path` 为本地仓绝对路径，`ref` 默认 `HEAD`。 |
+| `github` | `repo` 为公开仓的 `owner/repo`，`ref` 默认 `main`。 |
+
+可用安全相对路径 `subdir` 选子目录。模板根须有 `registry.json`，私包根须有 `SKILL.md` 或直接包含各有 `SKILL.md` 的包目录。
+多源模板重名时，`templateOverrides.<id>` 的 `from` 必须列全候选来源，`use` 从中指定唯一来源。如 `{"base":{"from":["official","local"],"use":"local"}}`。来源增减后重新核对，不能按注册顺序抢占。
+私包用 `exec_files` 列出要执行的包内相对路径，空数组明确表示无执行意图。用 `contract.requiredFiles` 列必备文件，`strictFileSet` 为真时只允许这组文件，`forbidGlobalCollision` 为真时禁止与全局包同名。
+
+**展示默认值。** 对照[配置样例](../assets/config.example.json)列出实际来源与范围，`_examples` 只作示例。
+默认 `hosts: ["local"]`、`defaultTemplate: "base"`、`templateOverrides: {}`、`skillSources: []`、`canary: true`、`minCliVersions: {}`。这意味着只选本机，未登记私包源或 CLI 版本下限，多 Bot 联合发布先试点。
 
 ### 第一拍与单点改配
-以 assets/config.example.json 为字段参考，_examples 只示例。首配采用原默认可用 `config apply --dry-run`。
-自选或单点用 `config apply --patch-stdin --dry-run`，输入如 `{"hosts":["local"],"canary":true}`。替换来源数组须给完整列表。
-核 dry_run_ready、base 与 effective、遮蔽、范围变化、targets 及私有 plan_file。保存来源不代表模板或私包已验真。
-审批绑定完整 plan_sha256，获批后 `config apply --apply --plan-file <p>`，不再传补丁、目标或标准输入。
-只认 verified 与 completed 的 committed 或核实一致的 no_change。复查主文件、只读覆盖层和 `setup scan --local-only`。
-若 stopped，列 completed 和 unresolved，按原 tx_id 转救援。损坏配置不以样例覆写。
+首配全用默认值时运行 `config apply --dry-run`。自选或单点改配时运行 `config apply --patch-stdin --dry-run`，从标准输入传入如 `{"hosts":["local"],"canary":true}` 的补丁。来源数组整体替换，须给出要保留的完整列表。
+确认 `dry_run_ready` 后，对比主配置 `base` 和实际生效的 `effective`，指出被覆盖层遮蔽的 `overrides_shadowed_keys`，核对 `targets` 与私有 `plan_file`。
+`scope_boundary_changed` 只提醒生效的 `hosts` 范围是否变化。本包无定时任务，该字段不会触发定时重绑。
+
+按[主干执行契约](../SKILL.md)审批和保存。核实 `verified` 及 `completed` 中的 `committed` 或确实一致的 `no_change`。复查 `config.json`、只读的 `overrides.json` 和 `setup scan --local-only`，确认 `ready` 后按本节开头分流。
+保存来源只登记配置，模板和私包仍需分别验真。配置损坏时禁止用样例覆写。若 `stopped`，列出 `completed` 与 `unresolved`，按原 `tx_id` 转[救援优先](private-skills.md)。

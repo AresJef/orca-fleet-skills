@@ -1,42 +1,58 @@
 # 私包、联合发布与事务救援
 
 ## 救援优先
-下列接 `gov.py`。即使主配置或覆盖层损坏也先走原外置路径与原身份的救援预演，不先运行普通健康门或重配。
-- `rollback --tx-id <完整ID> --dry-run` 检查原 TxManifest、首备、前后像、Bot 身份、引用及同名全局树。ID 为 32 位十六进制。
-- `cleanup-backups --tx-id <完整ID> --dry-run` 只清指定历史备份和相关账，撤销后将失去退路。省略 ID 可能枚举全部，优先逐项指定。
-  离线或目标路径已易主时核 offline 和原历史归属，不能借清理改现任 Bot。未结、夹杂未知文件就停。
-- 远端失联先按原环境和 tx_id 追查。救援预演会对 remote_intent 调内部 tx_status，核目标、计划、前后像和远端现值，可能更新本地账。
-  远端无记录也须证实前像未动，清理丢回执须核对应清理凭据。reconciled 且无目标仅说明核账结束，不算执行了新回滚。
-  失联、清单不符或第三值 Z 继续保留意图，绝不换环境重投。
-- 普通两步换包中断时核 pending、direction、live、displaced、staged。首改名后 live 为空，仅按已核方向从对应槽位复原 X。
-  由 rollback 计划接管可识别状态，明批后锁内复验、恢复并清意图。不认识的组合或 Z 停手，不手删 pending。
-- 审批规则同下。`rollback --apply --plan-file <p>` 核 rolled_back，`cleanup-backups --apply --plan-file <p>` 核 cleaned。
+显式救援沿用原身份和原外置路径。即使主配置或覆盖层损坏，也先预演救援，不先重配或等待普通健康检查通过。以下各阶段都按[主干执行契约](../SKILL.md)审批和执行。
+
+用完整的 32 位小写十六进制事务 ID 定位原事务。核对首次备份、备份目录中的事务清单（TxManifest）与状态目录的事务账，确认双账归属及变更前原态 X、计划预期态 Y。
+若目标被外部改成既非 X 也非 Y 的第三方状态（第三值 Z），保留现场，禁止覆盖。换包时还要按下文核实中断位置，不能只看安装目录是否存在。
+
+- `rollback --tx-id <完整ID> --dry-run` 检查目标身份、现值、首备和回滚后的引用。私包还须核对同名全局树。禁止回滚自身 SOUL。
+- `cleanup-backups --tx-id <完整ID> --dry-run` 只清指定历史备份和相关账，清理后失去该回退途径。省略 ID 可能枚举全部历史，优先逐项指定。目标离线或路径易主时核对 `offline` 和历史归属，不改现任 Bot。事务未结或混有未知文件时停止清理。
+
+### 远端回执丢失
+按原环境 ID 和原 `tx_id` 追查，不换环境重投。遇到远端未结意图 `remote_intent` 时，救援预演会自动调用内部 `tx_status`，核对目标、计划、前后像和远端现值，可能更新本地账。
+远端没有新事务记录时仍需证实前像未动。清理回执丢失时须核对相应清理凭据。仍失联、清单不符或出现第三值 Z 时保留意图，停止操作。
+
+### 两步换包中断
+普通私包换包中断时，核对 `pending`、换包方向 `direction`、当前安装树 `live`、移出的树 `displaced` 和暂存树 `staged`。未知组合一律停手，不手删 `pending`。
+若新旧树都存在且首次改名后 `live` 缺席，正向换包的 X 在 `.old`，反向换包的 X 在 `new`。交给获批的 `rollback` 在物理 Bot 锁内复验方向和槽位、恢复 X 并清除意图，不手工搬树。
+
+自更新若第二次改名失败且自动回迁也失败，或双账不一致、出现第三值 Z，立即停写保现场。核实原事务、首备、两棵树和锁的占用情况。仍有冲突时不得改名。
+仅当确认 `live` 缺席、`.old=X`、`new=Y` 且恢复已获授权时，才可将 `.old` 改回 `live`，不得覆盖已有路径。
+从复原的原包按同一事务 ID 预演并审批 `rollback`。脚本在锁内只接受已恢复的 `live=X`。读回双账均为 `rolled_back`，确认 `pending` 已清。
+
+### 救援读回
+执行返回 `verified` 后逐项核对 `decision`，回滚应为 `rolled_back`，清理应为 `cleaned`。`reconciled` 且 `targets` 为空只表示核账结束，不算执行新回滚。
+救援结束后重跑 `setup scan --local-only`。确认恢复 `ready` 后再回[主干](../SKILL.md)办理日常治理。仍缺配或阻塞时按主干探态分流。
 
 ## 先查再选
-`skills check --host <环境ID> --bot <BotID>` 核 checked、targets、unregistered_installed 和同名遮蔽。未登记只提示，不自动接管。
-私包源可为本地目录、本地 Git 或公开 GitHub。核版本、子目录、大小写唯一名、文件哈希及 exec_files。检查元数据不等于完整安装验真。
-`skills sync --host <环境ID> --bot <BotID> --skill <名称> --dry-run` 只同步登记包，核必备文件、严格文件集和预期内容。
-`skills uninstall --host <环境ID> --bot <BotID> --skill <名称> --dry-run` 要求明确单包，先查整份 SOUL.md 的依赖。
-R04 覆盖区外、目录、具体文件和执行引用，POSIX 还验执行位。优先先迁移引用，确需断引用才单列影响并带 `--allow-referenced` 重演审批。
-核 global_shadow_warning 和 global_untouched，不动同名全局包。合同禁止冲突时直接停。无差异按 no_change 核实，不冒充提交。
-普通换包优先原子交换。Windows 可走两步，其他平台缺原子支持时只有接受短暂无 live 的窗口后才带 `--allow-two-step-swap` 重演。
+运行 `skills check --host <环境ID> --bot <BotID>`，确认 `checked`，逐项查看 `targets` 和未登记的已装包 `unregistered_installed`。未登记包只提示，不自动接管。
+按[配置向导](setup-and-config.md)「治理分节」核实来源。检查版本、子目录、忽略大小写后仍唯一的包名、文件哈希与 `exec_files`。仅核对来源元数据不能证明安装内容完整。
+
+- 同步用 `skills sync --host <环境ID> --bot <BotID> --skill <名称> --dry-run`。只同步已登记包，核对必备文件、严格文件集和预期内容。
+- 卸载用 `skills uninstall --host <环境ID> --bot <BotID> --skill <名称> --dry-run`，必须明确指定单包。默认按卸载后的状态检查依赖。
+
+脚本的全文引用校验（报错前缀 `R04`）扫描整份 `SOUL.md`，包括区外正文、目录、具体文件和执行引用，POSIX 下还检查执行位。卸载前优先迁走引用。确需断开引用时，单列影响，再带 `--allow-referenced` 重新预演并审批。该例外会跳过本次全文引用校验。
+
+检查 `global_shadow_warning` 了解同名全局包是否会被遮蔽。合同禁止冲突时直接停。普通换包优先原子交换，Windows 可分两步改名。其他平台不支持原子交换时，须先明确接受 `live` 短暂缺席的风险，才加 `--allow-two-step-swap` 重演。
+执行后核实 `verified` 和 `completed`。实际提交项核对 `committed`、`tx_id` 和 `global_untouched`。若为 `no_change`，复核确实一致，不报新提交。按同范围复查安装和全局树，再回原请求或继续孵化、SOUL 治理。
+若 `stopped`，区分已完成、当前结果不明和后续未触及的项，按原事务转「救援优先」。
 
 ## 单机双波 Canary
-`rollout --host <环境ID> --bot <试点ID,其余ID> --skill <名称> --template <模板ID> --dry-run` 仅一台主机。
-按 targets 实际顺序核首个 Bot，逐 Bot 先私包后规则，预演模拟变更后的引用。顺序不符先停。禁止把自身规则列入。
-canary 开启且多目标时，第一波获批执行后核 canary_verified 与 completed。复验试点，再独立审批 remaining 的新摘要与 plan_file。
-第二波 `rollout --apply --plan-file <剩余计划路径>`。只有事先明确放弃试点才在预演加 `--all-at-once`，列明扩大后果。
+运行 `rollout --host <环境ID> --bot <试点ID,其余ID> --skill <名称> --template <模板ID> --dry-run`，只选一台主机，不得纳入自身 SOUL。
+脚本逐 Bot 先同步私包再同步规则，预演会模拟包变更后的引用。按 `targets` 实际顺序确认首个 Bot 是指定试点，顺序不符就停。
+`canary` 开启且有多个 Bot 时，首波获批执行后核对 `canary_verified` 和 `completed`。在试点复跑 `skills check` 和 `soul check`，通过后才对 `remaining` 的新摘要与 `plan_file` 独立请批。
+第二波仅使用剩余计划执行，逐项复验后回主干汇报。只有事先明确放弃试点并说明扩大影响，才可在预演时加 `--all-at-once`。若配置已关闭试点，先确认批准范围覆盖一次全量执行。
 
 ## 同步两步自更新
-仅 Bot 私有安装位置有效。`skills sync --target-self --dry-run` 只选本机自身治理包，不加 Bot 选择器。核完整源树与辅助脚本。
-获批后 `skills sync --apply --plan-file <p>` 同步完成两步，不能后台另起或手工重复调用内部入口。
-1. 锁内保留首备，准备同卷 .tmp-obg-stage、TxManifest 和包外 replace.py，核哈希后释锁。prepared 还未完成。
-2. 辅助程序另取物理 Bot 锁，登记 pending，验 X 与 Y，再移 live 到 .old、新树到 live。仅瞬时占用有界退避。
-   新版后检失败由已钉旧版核 .old=X 和 live=Y 再退回，复验 X。锁内核双账终态，提交后清暂存，清 pending 后释锁。
-   第二次改名失败会核 .old=X、new=Y 后尝试回迁。若仍失败，停写并核原事务、首备与两树，仅当 live 缺席才将 .old 改回 live。
-   从复原的原包按上方同一 ID 预演并审批 rollback。锁内仅接受 live=X，核双账 rolled_back、pending 已清和健康状态。
-   仅辅助程序自删失败单报清理警告。rolled_back 即使退出 0 仍是更新失败，双账不一致或第三值保现场。
+仅适用于本机自身 Bot 的私有治理包。只用 `skills sync --target-self --dry-run` 预演，不加 Bot 选择器。核对完整源树与辅助脚本，获批后运行 `skills sync --apply --plan-file <p>`。等待命令同步返回，禁止后台另起或手工直调内部入口。
 
-## 通用审批与读回
-核 dry_run_ready、对象、动作、差异、恢复限制及完整 plan_sha256，逐次明批。实写用相同命令组与动作，仅附 `--apply --plan-file <p>` 和原路径覆盖。
-核 verified、completed 每项 decision、tx_id 和私包全局保护。stopped 列已完成、当前不明及后续未触及，按 unresolved 核账，不整批重试。
+脚本自动完成以下两步。
+
+1. 在锁内保留首备，在同卷 `.tmp-obg-stage` 准备新树，写入事务清单和包外 `replace.py`，核验哈希后释锁。`prepared` 只表示准备完成。
+2. 主程序同步调用包外辅助程序。它另取物理 Bot 锁，登记 `pending`，核验 X 和 Y，将 `live` 移到 `.old`，再把 `new` 移到 `live`。仅对 Windows 瞬时占用作有界退避重试。
+
+第二次改名遇系统错误时，脚本核实 `.old=X`、`new=Y` 后尝试回迁。新版自检失败时，由已锁定哈希的旧版先核实 `.old=X`、`live=Y`，脚本再自动尝试退回并复验 X。
+脚本在锁内写入双账终态，提交时清理暂存，核实双账一致后清除 `pending` 再释锁。
+
+读回时仅辅助程序自删失败可单报清理警告。`status` 为 `rolled_back` 即使退出 0 也表示更新失败。回迁失败、双账不一致或出现第三值 Z 时立即停写，按「两步换包中断」保留现场并核账。确认提交并复验后回主干汇报。
