@@ -1,38 +1,46 @@
 # 运维写入与事务救援
 
-## 先确定可恢复范围
-命令接 `fleet_ops.py`。保留原 `--config-dir` 与 `--state-dir`，核选中主机、模块开关、排除项和实际目标。
-`skills-apply --dry-run` 按登记表规划全局技能及插件。`baseline-apply --dry-run` 仅规划防呆基线。
-两者没有临时按名或按机缩组开关。范围不对先独立改配，缺机、路由不明、任一远端预演失败均停。
-展示 changes、前像 X、预期后像 Y、配置和覆盖层、remote_plans、恢复限制与完整 plan_digest 对应的摘要前缀。
-获批后同命令将 `--dry-run` 换为 `--apply --expect-plan-digest <完整64位>`。脚本锁内复算，漂移重新预演审批。
-逐机核 hosts 和实际 changed_any。先前已提交的文件、主机和外部动作分开交账，失败不承诺整组自动回退。
+## 先向维护者展示可恢复范围
+以下命令接在 `fleet_ops.py` 后，保留原 `--config-dir` 与 `--state-dir`。明确要求回滚时直接按下文原事务核账，无需重配。
+更新前核对选中主机、模块开关、排除项和实际目标。`skills-apply --dry-run` 按登记表规划全局技能及插件，`baseline-apply --dry-run` 只规划防呆基线。
+两者均不能临时按名或按机缩小范围。范围不对先转[配置向导](setup-wizard.md) S8 独立改配。缺机、路由不明或任一远端预演失败时停止。
 
-## 按来源刹车
-- local_only 不拉上游，ignored 不接管。zip 核本地归档与 sha256，github_release 核仓、版本与实际内容。目标不得落 Bot 私包。
-- 有 .venv 时，普通替换须在只读覆盖层提供该机 `localVenv.<名称>` 的 rebuild 与 verify 参数数组，缺一即停。
-  审核解释器与环境路径，验活不得调用付费模型。归档不搬运本地环境，重建失败核回退。
-- external_command 默认关。只读覆盖层要有 enabled、完整 argv 和与登记完全一致的 affected_skills，每棵树锁 expected_tree_sha256。
-  单列可执行路径、参数后果和影响全集，拒绝 shell 拼接，脚本用 shell=False。超出登记树的副作用不承诺可恢复。
-- orca_bundled 核原生计划和预期树。多机目标树不同且应用版本错位报 ORCA_APP_VERSION_SKEW，退 2，先人工对齐落后机再预演。
-- Windows 目录联接要求 NTFS。基线只改目录授权的目标项，按 differences 核键与格式。结构歧义、读取失败、不可保格式即停。
-- 插件逐项原生更新，无旧版自动回滚。原生 3 表示需要权限，映射本包 2，当前项未改。列 updated、permission_required 与未尝试项。
-  重新授权须单列扩权后果。超时、回执不明或 unknown 退 3，先核实际安装态，不重放整批。
+向维护者展示 `changes`、变更前原态 X、计划预期态 Y、配置和覆盖层、`remote_plans`、恢复限制及本次 `plan_digest` 前 12 位。
+只有当次对象、动作与范围明确获批后，才在相同命令中把 `--dry-run` 换成 `--apply --expect-plan-digest <完整64位>`。计划或配置漂移须重新预演和审批。
 
-## 退出与持久账本
-| 码 | 处置 |
+## 哪些来源必须停写
+- `local_only` 不拉上游，`ignored` 不接管。对 `zip` 核对本地归档与 sha256，对 `github_release` 核对仓库、版本与实际内容。目标不得落入 Bot 私包。
+- 普通替换涉及 `.venv` 时，该机只读覆盖层的 `localVenv.<名称>` 必须同时提供 rebuild 和 verify 参数数组，缺一即停。
+  核实解释器与环境路径，验活不得调用付费模型。归档不搬运本地环境，重建失败要核对回退结果。
+- `external_command` 默认关闭。只读覆盖层须显式开启 enabled，给出完整 argv 和与登记完全一致的 affected_skills，每棵树都要锁定 `expected_tree_sha256`。
+  单列可执行路径、参数后果和全部影响对象，拒绝 shell 拼接，脚本以 `shell=False` 执行。登记树外的副作用无法保证恢复。
+- 对 `orca_bundled` 核对原生计划和预期树。多机目标树不同且应用版本错位时，脚本报 `ORCA_APP_VERSION_SKEW` 并退出 2。先人工对齐落后机，再预演。
+- Windows 目录联接要求 NTFS。基线只改目录授权的目标项，按 `differences` 核对键与格式。结构有歧义、读取失败或无法保留格式时停止。
+- 插件逐项原生更新，不能自动退回旧版。原生命令退出 3 表示需要权限，本包映射为 2，当前项未改。列出 `updated`、`permission_required` 和未尝试项，重新授权前单列扩权后果。
+  若超时、回执不明或结果为 `unknown`，本包退出 3。先人工核对实际安装状态，不重放整批。
+
+## 脚本自动校验与回退
+实写时脚本持有状态锁与技能根目录的内核文件锁，重新构建计划，核对完整摘要和配置快照。文件事务写入失败时，脚本尝试按账本恢复并验证原态。
+回退只覆盖可逆文件事务。逐机核对 `hosts` 和实际 `changed_any`，分别报告已提交的文件、主机和外部动作，不能承诺整组自动回退。
+
+## 按退出码核账
+| 码 | Agent 的处置 |
 | --- | --- |
-| 0 | dry_run_ready 仅预演，no_change 仅一致，verified_committed 才核动作结果 |
-| 1 | 采集失败、写失败已验证回退或定时退回禁用，报原错与实际后果 |
-| 2 | 当前动作安全刹车或参数错误，前项可能已成 |
-| 3 | recovery_required 或结果不明，保现场暂停后续 |
-| 42 | 仅巡检预检静默，不是写入成功 |
-`transactions/<tx_id>.json` 的 decision 仅 pending、committed、aborted。CLI status 描述本次调用，不能拿来覆盖持久决定。
-外部阶段单记 external_tx_id 与父交易。aborted 仍可能 partial，核 receipt。pending 会钉住 config.prev.json，不改账、不清备份。
+| 0 | `dry_run_ready` 仅预演，`no_change` 仅表示一致。只有 `verified_committed` 才按提交核对动作结果。 |
+| 1 | 区分采集失败、写失败后已验证回退和定时退回禁用，报告原错与实际后果。 |
+| 2 | 当前动作触发安全刹车或参数错误，检查前项是否已生效。 |
+| 3 | 出现 `recovery_required` 或结果不明时，保留现场，暂停后续动作并人工核账。 |
+| 42 | 仅表示巡检预检可静默，不代表写入成功。 |
 
-## 按事务退回
-按原机、原配置根与完整 32 位事务 ID 直接 `rollback --tx-id <id> --dry-run`，无需先重配。核 targets、record_sha256 和可用首备。
-只处理可逆文件交易。已过期、已中止、无文件变化的外部交易不可借此退版。多机分别按目标机账本处理。
-若当前仍为登记后像 Y 且备份为 X，明确批准后 `rollback --tx-id <id> --apply --expect-plan-digest <完整64位>`。
-倒序复原并逐项核 X。手动回滚成功看 verified_committed 和 action_result 为 rolled_back，原账 decision 为 aborted，rollback_result 为 verified。
-若 Y→Z、备份不符、后像缺失且无法确认原状，退 3 保留账本、备份和现场，禁止覆盖第三值 Z。
+`transactions/<tx_id>.json` 的 `decision` 只取 `pending`、`committed` 或 `aborted`。CLI 的 `status` 仅描述本次调用，不能覆盖持久决定。
+外部阶段单独记录 `external_tx_id` 与父交易。即使已 `aborted` 也可能有 `partial`，须核对 `receipt`。未结事务会占用 `config.prev.json`，不得改账或清理备份。
+
+## 按原事务回滚
+在原机、原配置根与状态目录，用完整 32 位 `tx_id` 运行 `rollback --tx-id <id> --dry-run`。核对 `targets`、`record_sha256` 和可用的首次备份。多机分别按目标机账本处理。
+只处理可逆文件事务。已过期、已中止或没有文件变化的外部交易不能借此退版。
+
+若目标仍为登记后像 Y 且备份为 X，明确获批后运行 `rollback --tx-id <id> --apply --expect-plan-digest <完整64位>`。脚本倒序复原并逐项验证 X。
+确认手动回滚成功须同时核实本次 `status` 为 `verified_committed`、`action_result` 为 `rolled_back`，原账 `decision` 为 `aborted`、`rollback_result` 为 `verified`。
+
+若外部改动使目标既非 X 也非 Y，就出现了第三值 Z（`THIRD_VALUE`）。发生 Y→Z、备份不符或后像缺失且无法确认原状时，退出 3，保留账本、备份和现场，禁止覆盖 Z。核账前不得继续写入。
+写后需要巡检复验时，转[巡检报告](patrol-report.md)核实新一轮覆盖和差异。
