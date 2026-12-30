@@ -15,6 +15,12 @@ else:
     from sandbox import ROOT, backup, fleet, gov
 
 PACKAGES = (fleet.PACKAGE, gov.PACKAGE, backup.PACKAGE)
+SEMVER = re.compile(
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*)?"
+    r"(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?"
+)
 STDLIB = set("""
 argparse base64 concurrent contextlib copy ctypes dataclasses datetime errno fcntl gzip hashlib
 importlib io itertools json msvcrt os pathlib platform queue re runpy shlex shutil signal sqlite3
@@ -196,6 +202,14 @@ class RepositoryTests(unittest.TestCase):
         self.assertTrue(marker)
         self.assertLessEqual(len(unique.splitlines()), 85)
 
+    def test_semver(self):
+        for version in ("1.0.0", "1.1.0", "0.0.1", "1.1.0-rc.1", "1.1.0+build.8",
+                        "1.1.0-alpha.0+exp.sha", "1.1.0-01a+001"):
+            self.assertIsNotNone(SEMVER.fullmatch(version), repr(version))
+        for version in ("01.1.0", "1.01.0", "1.1.00", "１.１.０", "1.1.0\n", "1.1",
+                        "1.1.0-01", "1.1.0-", "1.1.0+", "1.1.0-rc.01", "1.1.0+a..b"):
+            self.assertIsNone(SEMVER.fullmatch(version), repr(version))
+
     def test_metadata_and_links(self):
         versions = set()
         docs = {ROOT / "README.md": ROOT, ROOT / "shared/first-run.md": ROOT}
@@ -210,7 +224,8 @@ class RepositoryTests(unittest.TestCase):
             header = metadata(text.split("---\n", 2)[1])
             self.assertEqual(header["name"], package.name)
             version = header["metadata"]["version"]
-            self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+            self.assertIsInstance(version, str)
+            self.assertIsNotNone(SEMVER.fullmatch(version), (skill, version))
             versions.add(version)
             self.assertLessEqual(len(header["description"]), 220)
             for phrase in ("人工点名", "不授权写盘"):
