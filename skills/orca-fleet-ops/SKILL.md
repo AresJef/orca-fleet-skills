@@ -15,6 +15,7 @@ metadata:
 - `ready` 表示已有有效配置，按原请求办理。
 - `absent` 表示缺配，转配置向导 S2，先排除入口迁移。
 - `blocked` 即使退出 0 也要停写，报告 `blocked_reason` 并核账。
+- 若 `bot.json` 损坏等身份问题导致 `SELF_BOT_IDENTITY_CORRUPT`，脚本退出 1，输出不含 `config_state`。立即停步，禁止降级为全局安装。
 
 只有发现结果可信且仅选本机时才跳过跨机比较和远端连接。多机还要检查一致性，缺机、超时或字段不可读时报告覆盖不全。
 
@@ -35,6 +36,7 @@ metadata:
 ## 执行契约
 `patrol` 只读业务数据，仍更新状态与缓存。定时只运行 `patrol --precheck`。
 高危动作仅限人工点名，支持的宿主禁用隐式触发。`setup-apply`、`schedule-apply`、`skills-migrate`、`skills-apply`、`baseline-apply`、`rollback` 默认预演。
+凡有文件改动，提交成功后都会自动轮换并删除同一状态目录中超出保留范围的旧事务备份，审批前须按[写入保护](references/apply-safeguards.md)告知维护者。
 展示当次对象、动作、范围、实际差异与恢复限制。调用、答题和草稿均不授权。明确获批后用 `--apply --expect-plan-digest <完整64位>` 锁定 `plan_digest`，漂移须重新预演和审批。
 
 | 退出码 | 如何处理 |

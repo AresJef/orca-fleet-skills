@@ -47,7 +47,7 @@ PowerShell 用调用运算符 `&`。仅当退出 0 且输出真实解释器路�
 核对 `package`、`install_mode`、`config_path`、`os_platform`、`host_timezone`、`orca_available`、`current_worktree`、`existing_workspaces`、`installed_providers`。
 分开验证身份、安装根和配置位置。按命令行、环境变量、自动推导的优先级列出配置、状态和固定锁目录。
 
-- 身份损坏或遇身份软链时报 `SELF_BOT_IDENTITY_CORRUPT`，不得降级为全局安装。超时、缺字段或身份不明就暂停该包，不能当作缺配覆写。
+- 身份损坏或遇身份软链时报 `SELF_BOT_IDENTITY_CORRUPT`，运维和治理此时退出 1。立即停步，不得降级为全局安装。超时、缺字段或身份不明就暂停该包，不能当作缺配覆写。
 - `blocked` 时保留现场，列出未结事务、损坏、权限或覆盖冲突等原因并核账。无关包异常不阻断当前包，也不催配。
 - `ready` 时直接办理原请求，单改走 S8。有效配置可以没有历史事务。
 - `absent` 时只联配同一 `install_mode` 下缺配的包。跨形态并存只提示，不扩大用户已定范围。仅当同形态至少两包缺配且范围未定时，做一次联配范围确认，推荐一次配完，也可只配当前包。
@@ -116,14 +116,16 @@ bot 仅走 `--bot` 目标，核名称、稳定 ID、新会话和聊天投递，�
 新单先建为禁用，再用 show 逐字段验真。默认保持禁用，只有预演包含且明确获批 `--enable-after-verify` 才启用，并再次 show 核实。
 失联或不符时按同一 ID 核归属，在已批退路内尝试停用并读回。只有确证禁用才报已停，否则报未决并阻断后续单。
 
+**单点改配后核对定时。** 边界改变须重绑，备份换根先走停单和静止检查。
+`scope_boundary_changed == false` 仅表示本次改动本身不要求重绑。仍须经现网清点和读回核实已启用、模式和完整边界一致，才能报定时正常。分别报告未建、禁用、漂移或未核实。只改留存等业务项时，不因禁用或查不到定时就强制重绑。
+
 ### S8 收尾与日后单点改配
 仅要求初始化时到此结束。若原请求还含业务任务，只续办只读 `patrol`、`soul check`、`skills check` 或 `backup --dry-run`，实写另批。
 
 入口迁移先回 S2。单改用 `--patch-stdin`，仅合并原 `config.json`。对象递归合并，数组整体替换，null 是须通过类型校验的显式值。拒绝未知键，不隐式删除。
 只读 `overrides.json`，不回写。列出 `overrides_shadowed_keys`，按 S5–S6 重新审批并读回，实写前重核两层配置。
 
-边界变化以各包分节为准。只有 `orca-fleet-ops` 和 `orca-bot-backup` 按各自 S7 核对定时，边界改变须重绑，备份换根先走停单和静止检查。`orca-bot-governance` 无定时，跳过此环节。
-`scope_boundary_changed == false` 仅表示本次改动本身不要求重绑。仍须经现网清点和读回核实已启用、模式和完整边界一致，才能报定时正常。分别报告未建、禁用、漂移或未核实。只改留存等业务项时，不因禁用或查不到定时就强制重绑。
+边界变化以各包分节为准。运维与备份按 S7 核实定时状态和重绑边界，治理无定时，跳过此环节。
 <!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_MD_END>>> -->
 
 ## 运维分节
@@ -146,6 +148,7 @@ S4 一起确认四个模块是否都开启、是否每天只读巡检。默认�
 - `setup-apply --patch-stdin --dry-run` 要求已有 `config.json`，首配不可用。只补原主文件已知键，例如 `{"modules":{"ai_cli":false}}`。
 
 对照 `draft_modules`、`draft_hosts` 和生效的 `modules`、`hosts`，列出 `changed_fields` 与 `effective_sha256`。受覆盖层遮蔽的改动不能报已生效。
+保存配置也会触发跨动作的旧事务备份轮换，审批前按[写入保护](apply-safeguards.md)说明恢复限制。
 本分节每次预演都独立审批。获批后保持参数与输入一致，用主干的完整 64 位摘要锁替换 `--dry-run`。S6 读回生效模块、主机及外置文件，配置提交不代表已迁移或启用定时。
 
 运维定时边界不绑定 `hosts` 或 `modules`，因此 `setup-apply` 的计划恒返回 `scope_boundary_changed: false`。更换解释器、脚本、配置目录或状态目录才属入口迁移，回 S2 核旧账。现网状态另按 S7 核实。
