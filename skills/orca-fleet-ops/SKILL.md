@@ -3,7 +3,7 @@ name: orca-fleet-ops
 description: "巡检全局 Skills、插件、AI CLI 版本、工具防呆基线与 Orca 设置，按审批迁移、更新和回滚。Fleet patrol and global skill maintenance, not for CLI upgrades, Bot private skills, or backups. 不升级 CLI，不管 Bot 私包或备份。高危写盘、配置、定时仅人工点名，调用本身不授权写盘。"
 metadata:
   short-description: "巡检全局技能、扩展、版本、基线和设置，按审批维护与回滚。"
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # Orca 单机与多机运维

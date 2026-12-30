@@ -3,7 +3,7 @@ name: orca-bot-governance
 description: "仅人工点名时手动校验、同步 Bot SOUL 与私有技能，支持孵化和事务救援。Bot SOUL and private skill checks, sync, incubation and recovery. Not for global skills or backups. 调用不授权写盘，无定时任务。全局技能归 orca-fleet-ops，备份归 orca-bot-backup。"
 metadata:
   short-description: "手动校验和同步 Bot SOUL 与私有技能，支持孵化、回滚和清理。"
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # Orca Bot 规则与私包治理

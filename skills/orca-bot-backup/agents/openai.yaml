@@ -1,6 +1,6 @@
 interface:
   display_name: "Orca Bot 备份与恢复"
-  short_description: "备份 Bot 固定五根，核对告警和定时，支持独立恢复。"
-  default_prompt: "使用 $orca-bot-backup，请先核对备份范围、根和写者，只做状态检查或恢复预演。配置、定时与实写另批。"
+  short_description: "备份 Bot 固定五根，补采并核对告警与定时，支持独立恢复。"
+  default_prompt: "使用 $orca-bot-backup，按请求只查状态、告警与定时，或预演备份、补采和独立恢复。列明范围与风险，配置、挂单和实写另批。"
 policy:
   allow_implicit_invocation: false

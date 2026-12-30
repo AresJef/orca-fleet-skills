@@ -24,7 +24,9 @@ python -I -B skills/orca-bot-governance/scripts/gov.py setup scan --local-only
 python -I -B skills/orca-bot-backup/scripts/bot_backup.py discover --local-only
 ```
 
-`absent` 进入首配，`ready` 继续原任务，`blocked` 先核账。人工写入口默认预演，可显式传 `--dry-run`。点名和回答问题均不授权写入。核对目标、差异和退路后逐项批准，运维用 `--apply --expect-plan-digest`，备份和恢复用 `--apply --expect-plan-sha`，均传完整 64 位十六进制摘要。治理使用已核验摘要的原计划文件和 `--apply --plan-file`。计划漂移须重新预演。
+`absent` 进入首配，`ready` 继续原任务，`blocked` 停写核账。备份的 `discover --local-only` 在 `blocked` 时退出 1，仍会输出有效 JSON。请读取 `config_state` 和 `blocked_reason`，避免误判为脚本崩溃。
+
+人工写入口默认预演，可显式传 `--dry-run`。点名和回答问题均不授权写入。核对目标、差异和退路后逐项批准，运维用 `--apply --expect-plan-digest`，备份和恢复用 `--apply --expect-plan-sha`，均传完整 64 位十六进制摘要。治理使用已核验摘要的原计划文件和 `--apply --plan-file`。计划漂移须重新预演。
 
 保存配置与创建定时分开审批。新定时先禁用，只有另批 `--enable-after-verify` 才验真后启用。换根前逐单停用并复读，确认旧根无在途写者和未结提交。不要用 `precheck` 试跑，它可以触发真实备份。
 
@@ -47,7 +49,7 @@ python -I -B skills/orca-bot-backup/scripts/bot_backup.py discover --local-only
 
 ## 开发验证
 
-修改共享源后运行 `python -I -B tools/sync_shared.py --sync` 更新受管副本。验证已有检出时直接检查漂移。
+修改共享源后运行 `python -I -B tools/sync_shared.py --sync` 更新受管副本。首次配置说明按核心段和定时段同步，三个包都包含核心段，只有运维和备份包含定时正文。验证已有检出时直接检查漂移。
 
 ```sh
 python -I -B tools/sync_shared.py --check --json

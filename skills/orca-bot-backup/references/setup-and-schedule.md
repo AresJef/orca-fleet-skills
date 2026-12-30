@@ -127,44 +127,51 @@ bot 仅走 `--bot` 目标，核名称、稳定 ID、新会话和聊天投递，�
 <!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_MD_END>>> -->
 
 ## 备份分节
-以下接 `bot_backup.py`。若指定 `--config-dir <目录> --state-dir <目录>`，每次保持一致，切换状态目录可能改变写者及绑定。
+
+以下命令接在 `bot_backup.py` 后。若指定 `--config-dir <目录>` 或 `--state-dir <目录>`，后续沿用原路径。切换状态目录可能改变写者和绑定，先按 S2 核旧账。
 
 ### 四档配置
-1. 自动用 `discover --local-only` 核身份、配置与事务。`discover` 或 `discover --survey-stdin` 查看 hosts 和 backup_root_state。
-   不开远端终端。`source_scan=pending` 不能报文件已核。固定 SOUL.md、MEMORY.md、memory、skills、config 和双扫不可关。
-2. 必问“明文镜像放在哪个绝对目录？是否每天自动备份并补采？”路径由用户给定，展开后确认。
-   拒绝路径重叠、链接、重解析点、穿越及 Bot 区，核安装、锁、配置、状态和备份根彼此隔离。
-3. 条件命中才问主机例外、定时目标或合法二进制例外。binaryAllowlist 逐项精确绑定 relPath 与 64 位 sha256。
-   核计划 boundary.writer_identity 与 current_writer。写者为持久 global 或 bot 身份，不接受 local。
-4. 默认留存 30 天与最近 10 份取并集，最多 60 份。离线宽限 72 小时，故障即报，最多 4 机并读、串行提交。
-   默认二进制例外为空。同步冲突标记固定为 .!sync、.conflict、.sync-conflict- 和 conflicted copy，不能随口关闭。
 
-### 第一拍
-`setup-apply --patch-stdin --dry-run` 输入如 `{"backupRoot":"<绝对目录>","hosts":["local"]}`，首次补齐包内默认。
-也可 `setup-apply --answers-file <私有输入绝对路径> --dry-run`。单改留存用补丁如 `{"retention":{"days":45}}`。
-核 base_config、effective、boundary、previous_boundary 和 backup_root_state。按实际生效根判断是否切根。
-- empty 仅限五项认领资产全缺。首轮获批实采或已启定时可初始化建表认领。owned 核本机表和状态分区。
-- foreign 有效异主表优先换目录。若坚持用原根，确认旧机停写，独立手动备份预演并审批 `--claim-writer`，认领前不挂定时。
-- MISSING_STATUS_TABLE 表示已有资产缺表，即便预演返回 0 也停。保留镜像与快照，核原分区日志或换目录，禁止接管代修。
-获批后保留原参数与输入，把 `--dry-run` 换为 `--apply --expect-plan-sha <plan_sha256>`。换根须先过下列前三步。
-核 verified_committed、生效视图和 `status`。未完成读回不推进定时。
+1. **自动核对。** 按 S2 探态后，用 `discover` 或 `discover --survey-stdin` 查看 `hosts` 和 `backup_root_state`。发现阶段不开远端终端，`source_scan=pending` 表示尚未核查源文件。
+2. **必须确认。** 请用户给出明文镜像的绝对目录，展开后确认实际位置，并问是否每天自动备份和补采。拒绝链接、重解析点、路径穿越及 Bot 区，确保根与安装、锁、配置、状态目录互不重叠。
+3. **按需追问。** 有主机例外、定时目标或合法二进制例外时才追问。对照 `boundary.writer_identity` 和 `current_writer`，写者必须是持久的 `global:<uid>` 或 `bot:<id>`。
+4. **说明默认策略。** 默认只选本机。保留近 30 天与最近 10 份快照的并集，上限 60 份。离线宽限 72 小时，故障即报（`alertOnFailure: true`）。最多 4 机并读，串行提交。
+   `binaryAllowlist` 默认为空，获批例外逐项绑定 `relPath` 和 64 位小写十六进制 `sha256`。冲突标记固定为 `.!sync`、`.conflict`、`.sync-conflict-`、`conflicted copy`，不可关闭。
+
+根内仅认领 `status.json`、`latest`、`snapshots`、`tools`、`README.md`。按下面的判定核对预演结果。
+
+| 根状态 | 如何处理 |
+| --- | --- |
+| `empty` | 五项全缺。首次获批实采或已启定时可建表认领，保存配置本身不建表。 |
+| `owned` | 有效表的写者与当前身份一致。对照本机状态分区核账。 |
+| `foreign` | 有效表属于其他写者，优先换目录。必须沿用时先确认旧机及定时停写，再按[备份与告警](backup-and-alerts.md)独立预演并审批 `--claim-writer`。接管前不挂定时。 |
+| `MISSING_STATUS_TABLE` | 已有其他资产却缺表。`setup-apply --dry-run` 即使退出 0 也立即停手，实写会被拦截。保留镜像和快照，核原分区日志或另选目录，禁止接管代修。 |
+
+### 第一拍保存配置
+
+用 `setup-apply --patch-stdin --dry-run` 传入补丁，如 `{"backupRoot":"<绝对目录>","hosts":["local"]}`，首次从包内默认值补齐。单改留存可传 `{"retention":{"days":45}}`。也可用 `setup-apply --answers-file <私有输入绝对路径> --dry-run`。
+核对 `base_config`、`effective` 和 `backup_root_state`，按生效视图判断是否换根。比较 `previous_boundary` 和 `boundary`，边界包括规范化的 Python 和脚本路径、配置和状态目录、锁根、安装形态与安装身份、写者身份及 `backupRoot`，不含 `hosts`、`retention` 等业务策略。
+
+已有配置切换到不同的生效根时，`scope_boundary_changed` 与 `rebind_required` 均为真。先完成下列前三步，旧单未停或旧根仍忙时实写会被 `STOP_OLD_SCHEDULE_FIRST` 或 `OLD_ROOT_BUSY` 拦截。
+按 S5 获批后保留参数和输入，把 `--dry-run` 换成 `--apply --expect-plan-sha <完整64位plan_sha256>`。核对 `verified_committed`、生效视图和 `status`，读回未完成时不得挂定时。
 
 ### 换 backupRoot 的五步闭环
-1. 合并审批。按 S7 清点全部旧主轮与补采，核 ID、绑定、原启用态和写者。确认单列旧根 A、新根 B、配置摘要、逐单 ID、停用窗口和失败退路。
-   明批“停这些旧单并切根”前不动任何单。没有受控停用入口就停在清单，请维护者停后逐单读回。
-2. 逐单停用。按 C1 每单先 show 核原 ID 前态，已禁用保持。对已批启用单执行 `orca automations edit <id> --disabled --environment local --json`。
-   同 ID 再 show 核禁用与归属。首笔未决或撤批立即停，列已停、未知、未触及，不能继续切根。
-3. 确认 A 静止。冻结新手动备份，逐单跑 `orca automations runs --id <id> --environment local --json`，核完整历史与在途状态。
-   用原配置 `status` 核 in_flight、pending_commit 与旧根分区 `roots/<sha16>/last-run.json`、`pending-commit.json`。
-   运行中等待再核，未结提交保留旧配置按原根流程收口。查不清暂停，告知不可拔旧盘。运行租约不提供跨根原子排他。
-4. 复核摘要与两层配置后才写 B 并读回。若失败，仅配置仍为 A、原绑定及写者未漂移时，按已批退路或另批恢复原先启用的单。
-   逐单复核前态后用 `orca automations edit <id> --enabled --environment local --json` 并 show 验真。已为 B、第三值或不明都先核账，不重启 A。
-5. 独立第二拍。按 B 的边界走 S7 重绑，旧单保持停用。拒绝重绑则报“位置已换、原任务已停、尚未重绑”。
+
+1. **合并审批停单和切根。** 按 S7 清点全部旧主轮和补采，核对 ID、绑定、原启用态及写者。列明旧根 A、新根 B、配置摘要、各单 ID、停用窗口和失败退路。明确获批前不动任何单。无受控停用入口时停在清单，请维护者停用后逐单读回。
+2. **逐单停用并验真。** 按 S3 剥离路由环境变量，固定已核验的 CLI 构建，显式传 `--environment local`。每单先按 S7 用 `show` 核原 ID 和前态，已禁用的保持不动。仅对获批的启用单执行 `orca automations edit <id> --disabled --environment local --json`，再用同一 ID 的 `show` 核实禁用与归属。任一结果未决或用户撤批即停，列出已停、未知和未触及的单，不切根。
+3. **确认 A 静止。** 暂停新手动备份，逐单用 `orca automations runs --id <id> --environment local --json` 翻完历史，确认无在途任务。按原配置用 `status` 核对 `in_flight`、`pending_commit` 和旧分区 `roots/<sha16>/` 下的 `last-run.json`、`pending-commit.json`。仍在运行就等待再核，未结提交按[原根流程](backup-and-alerts.md)处理后重新检查。查不清就暂停并告知不可拔旧盘，同根租约不能阻止跨根写入。
+4. **复核摘要及两层配置，再保存 B 并读回。** 失败后仅当配置仍为 A、原绑定和写者未漂移时，才可按已批退路或另批恢复原先启用的单。逐单核对前态，执行 `orca automations edit <id> --enabled --environment local --json` 后再用 `show` 验真。若已切至 B、状态不明，或配置被外部改成既非原态 X 也非预期态 Y 的第三方状态，先核账，禁止重启 A 的旧单。
+5. **独立审批第二拍。** 旧单保持停用，按 B 的边界走 S7 重绑。若用户拒绝，明确报告位置已换、原任务已停、尚未重绑。
 
 ### S7 主轮和补采分单
-全局例 `schedule --provider <代理ID> --workspace <工作区ID> --timezone <时区> --enable-after-verify --dry-run`。
-Bot 例 `schedule --bot <名称> --bot-id <稳定ID> --timezone <时区> --enable-after-verify --dry-run`。
-主轮默认每日 06:00，补采在同组参数加 `--catchup-only` 独立预演，默认 18:00。可用 `--rrule` 指定规则。
-仅建禁用单则从预演起去掉启用开关。禁传人工认领参数。每单独立核实际作用对象、existing_id、enabled、scope_sha 和 binding_id。
-按第一拍相同的摘要参数形式逐单实写，各用本单完整摘要。核 receipt.id 与 receipt.status，enabled_verified 才报启用。
-disabled_verified 报禁用，disabled_reverted 报退回禁用，outcome_unknown 停手核账。断线回 S7，不删绑定记录、不盲重放。
+
+全局安装可用 `schedule --provider <代理ID> --workspace <工作区ID> --timezone <时区> --enable-after-verify --dry-run`。
+Bot 私装用 `schedule --bot <名称> --bot-id <稳定ID> --timezone <时区> --enable-after-verify --dry-run`。
+主轮默认每日 06:00。补采另加 `--catchup-only` 独立预演，默认每日 18:00。可用 `--rrule` 指定规则。备份省略 `--timezone` 时默认取本机 IANA 时区，运维默认 UTC。按 S7 显式传入本机 IANA 时区以免歧义。
+
+仅建禁用单时从预演起去掉 `--enable-after-verify`。定时禁带人工认领参数。核对预演返回的 `existing_id`、`enabled`、`scope_sha`、`binding_id`、`backup_root_state` 和 `writer_identity`。没有 ID 时不能凭 `enabled: false` 认定已有禁用单。只读核单、冲突或缺目标时，按共享 S7 用 `list` 和 `show` 核实。
+
+逐单获批后保留该单全部目标、策略及路径参数，包括原有的 `--bot`、`--bot-id` 或 `--provider`、`--workspace` 等目标选项，以及 `--timezone`、`--catchup-only`、`--rrule`、`--enable-after-verify`、`--config-dir`、`--state-dir`。只将 `--dry-run` 换为 `--apply --expect-plan-sha <本单完整64位plan_sha256>`。
+
+读回 `receipt.id` 和 `receipt.status`。退出 0 时，`enabled_verified` 才可报启用，`disabled_verified` 报禁用。退出 1 仍要查回执，`disabled_reverted` 表示已退回禁用，`outcome_unknown` 表示结果未决。失败即停，断线回共享 S7 核实，不删绑定记录、不盲重放。
+完成后按 S8 回[主干](../SKILL.md)续办原请求，只读 `status` 或运行 `backup --dry-run`，实写另批。
