@@ -41,7 +41,7 @@ jobs:
           import sys
           import tempfile
 
-          revision = "dd83dbf020897105286a27e627bfd12e58c27b52"
+          revision = "b1c340e8e26683f52e6fa335b951f47428956456"
           expected = "25e75eec045030d6831c523883e8a355b0053ae615654aebd6a2dd9a97e2c6a8"
           with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
               git = ["git", "-C", folder, "-c", "core.autocrlf=false", "-c", "core.eol=lf"]

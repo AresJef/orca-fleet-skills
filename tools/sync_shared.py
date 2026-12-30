@@ -14,6 +14,7 @@ COPIES = {OPS: (*BASE, FS, "_rt06.py"), GOV: BASE, BACKUP: (*BASE, "_rt06.py")}
 MANAGED = {name.casefold() for names in COPIES.values() for name in names}
 DOCS = {OPS: "setup-wizard.md", GOV: "setup-and-config.md", BACKUP: "setup-and-schedule.md"}
 FULL, FRONT, CLI, DOC = "FLEET_FS_FULL", "FLEET_FS_FRONT", "ORCA_CLI_MIN", "FIRST_RUN_MD"
+CORE, SCHEDULE = "FIRST_RUN_CORE", "FIRST_RUN_SCHEDULE"
 EMBEDS = {GOV: {"_target_ops.py": (FULL,), "_replace_self.py": (FRONT,)},
           BACKUP: {"restore_bot.py": (FULL, CLI), "_obb/probe.py": (FRONT,)}}
 
@@ -42,13 +43,15 @@ def read(path, optional=False):
 
 
 def markers(key):
-    template = "<!-- {} -->" if key == DOC else "# {}"
+    template = "<!-- {} -->" if key in (DOC, CORE, SCHEDULE) else "# {}"
     return tuple(template.format(f"<<<ORCA_FLEET_MANAGED:{key}_{end}>>>").encode()
                  for end in ("START", "END"))
 
 
 def span(data, key, path):
     start, end = markers(key)
+    if key in (DOC, CORE, SCHEDULE) and data.count(b"ORCA_FLEET_MANAGED") != 2:
+        raise ValueError(f"Unexpected managed markers {key}: {path}")
     lines = data.split(b"\n")
     if (data.count(start) != 1 or data.count(end) != 1 or start not in lines
             or end not in lines or lines.index(start) >= lines.index(end)):
@@ -57,7 +60,8 @@ def span(data, key, path):
 
 
 def fragment(root, key):
-    path = root / "shared" / {FULL: FS, FRONT: FS, CLI: REMOTE, DOC: "first-run.md"}[key]
+    sources = {FULL: FS, FRONT: FS, CLI: REMOTE, DOC: "first-run.md", CORE: "first-run.md"}
+    path = root / "shared" / sources[key]
     data = read(path)
     if b"\r" in data:
         raise ValueError(f"CRLF or CR: {path}")
@@ -67,6 +71,14 @@ def fragment(root, key):
     start, end = markers(key)
     if start in data or end in data or not data.endswith(b"\n"):
         raise ValueError(f"Conflicting markers or missing final LF: {path}")
+    if key in (DOC, CORE):
+        left, right = span(data, SCHEDULE, path)
+        if key == CORE:
+            data = data[:left].rstrip(b"\n") + b"\n\n" + data[right:].lstrip(b"\n")
+            data = data.rstrip(b"\n") + b"\n"
+        else:
+            for marker in markers(SCHEDULE):
+                data = data.replace(marker + b"\n", b"")
     return start + b"\n" + data + end
 
 
@@ -107,7 +119,7 @@ def inspect(root, pkg, skip_docs, changes, errors):
                     errors.append(f"Unexpected shared entry: {item}")
     targets.update({scripts / file: keys for file, keys in EMBEDS.get(pkg, {}).items()})
     if not skip_docs:
-        targets[package / "references" / DOCS[pkg]] = (DOC,)
+        targets[package / "references" / DOCS[pkg]] = (CORE,) if pkg == GOV else (DOC,)
     for path, keys in targets.items():
         try:
             actual = read(path, optional=not keys)

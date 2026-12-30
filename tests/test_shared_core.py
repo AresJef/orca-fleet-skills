@@ -71,12 +71,20 @@ def slot(key):
     return (prefix + "START>>>\n" + prefix + "END>>>\n").encode()
 
 
+def doc_block(key, content=b""):
+    start = f"<!-- <<<ORCA_FLEET_MANAGED:{key}_START>>> -->\n".encode()
+    end = f"<!-- <<<ORCA_FLEET_MANAGED:{key}_END>>> -->\n".encode()
+    return start + content + end
+
+
 class SyncTests(TemporaryCase):
     def setUp(self):
         super().setUp()
         shared = self.root / "shared"
         shutil.copytree(ROOT / "shared", shared)
-        (shared / "first-run.md").write_bytes(b"first run\n")
+        self.source = shared / "first-run.md"
+        schedule = doc_block("FIRST_RUN_SCHEDULE", b"### S7\n_rt06.py\n")
+        self.source.write_bytes(b"first run\n\n" + schedule + b"\n### S8\n")
         self.ops, self.gov, self.backup = [self.root / "skills" / pkg / "scripts"
                                            for pkg in (OPS, GOV, BACKUP)]
         self.copy = self.ops / "_shared/_fleet_common.py"
@@ -93,8 +101,7 @@ class SyncTests(TemporaryCase):
                               (self.backup, "setup-and-schedule")):
             file = scripts.parent / "references" / (name + ".md")
             file.parent.mkdir(parents=True)
-            file.write_bytes(b"<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_MD_START>>> -->\n"
-                             b"<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_MD_END>>> -->\n")
+            file.write_bytes(doc_block("FIRST_RUN_CORE" if scripts == self.gov else "FIRST_RUN_MD"))
             self.docs.append(file)
 
     def cli(self, *args, code=0):
@@ -111,8 +118,11 @@ class SyncTests(TemporaryCase):
         self.cli("--sync")
         self.assertTrue(json.loads(self.cli("--check", "--json"))["ok"])
         self.assertFalse(self.cli("--sync", "--dry-run"))
-        for doc in self.docs:
-            self.assertIn(b"\nfirst run\n", doc.read_bytes())
+        ops, gov, backup = self.docs
+        full = doc_block("FIRST_RUN_MD", b"first run\n\n### S7\n_rt06.py\n\n### S8\n")
+        self.assertEqual(ops.read_bytes(), full)
+        self.assertEqual(backup.read_bytes(), full)
+        self.assertEqual(gov.read_bytes(), doc_block("FIRST_RUN_CORE", b"first run\n\n### S8\n"))
         for folder, extras in ((self.ops, {"_fleet_fs.py", "_rt06.py"}),
                                (self.gov, set()), (self.backup, {"_rt06.py"})):
             shared = folder / "_shared"
@@ -137,6 +147,35 @@ class SyncTests(TemporaryCase):
                         self.assertIn(alias.name, "ctypes hashlib json os re stat sys tempfile threading "
                                       "time unicodedata msvcrt fcntl shutil subprocess".split())
         self.assertIn(b"# private\n", self.restore.read_bytes())
+
+    def test_invalid_schedule_never_writes(self):
+        original = self.source.read_bytes()
+        start, end = doc_block("FIRST_RUN_SCHEDULE").splitlines(keepends=True)
+        for broken in (original.replace(start, b""), original.replace(end, b""),
+                       original + start, original + end, end + original.replace(end, b""),
+                       original.replace(start, b" " + start), original.replace(end, b"\t" + end),
+                       original.replace(end, doc_block("FIRST_RUN_MD") + end),
+                       original + doc_block("UNKNOWN"), original.replace(b"\n", b"\r\n"),
+                       original.rstrip(b"\n")):
+            self.source.write_bytes(broken)
+            before = {file: file.stat().st_mtime_ns for file in self.root.rglob("*")}
+            for action in ("--check", "--sync"):
+                with self.subTest(source=broken, action=action):
+                    report = json.loads(self.cli(action, "--json", code=1))
+                    self.assertTrue(any(str(self.source) in error for error in report["errors"]))
+                    self.assertEqual(before, {file: file.stat().st_mtime_ns for file in self.root.rglob("*")})
+
+    def test_invalid_document_markers(self):
+        self.cli("--sync")
+        for path in self.docs:
+            original = path.read_bytes()
+            other = "FIRST_RUN_MD" if path == self.docs[1] else "FIRST_RUN_CORE"
+            for broken in (doc_block(other), b"missing\n", b" " + original,
+                           original + doc_block("FIRST_RUN_SCHEDULE")):
+                with self.subTest(path=path, content=broken):
+                    path.write_bytes(broken)
+                    self.assertIn(str(path), self.cli("--check", code=1))
+            path.write_bytes(original)
 
     def test_drift_diff_missing_and_unexpected(self):
         self.cli("--sync")

@@ -1,6 +1,6 @@
 # 治理配置与来源
 
-<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_MD_START>>> -->
+<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_CORE_START>>> -->
 ## 首次配置、续开与改配
 
 ### S0 先看原意图
@@ -66,29 +66,13 @@ bot 在括号附稳定 ID、路径和摘要前缀，说明所选 Bot 的 `<bot-h
 - backup 核 `plan_sha256`，用 `--expect-plan-sha` 锁定并复核根和写者。
 首个失败即停，保留健康前包，报“已生效 / 失败或未决 / 尚未配”。续配重新探态，不重放前包。
 
-### S7 第二拍逐单核对定时
-gov 零定时，跳过该包继续 backup。首配只推进 S6 已批、读回且勾选的子集。
-预演前比对 S6 回执与磁盘生效视图，核规范路径、根、写者、分包主机 ID 与例外、模式和实写后果。
-差异高亮重确认，回执丢失或续开则完整展示现状重新确认对象，不凭数量或旧勾选推断。
-新建前或断线重入，先经 C1 在原环境跑 `orca automations list --environment local --json`，
-逐单 `orca automations show <id> --environment local --json`，用包内 `_rt06.py` 的 decode_rt06_wrapper 解码，核包、脚本、身份、binding_id、边界、模式、投递和时段。
-一致已启保留，唯一同源禁用重验获批按原 ID 续启，确证缺失且无未决冲突才预演补建。重复、第三值、查不全或归属不清即停。
-global 合问一次可启动 `--provider` 和唯一目标，优先既有 `--workspace`，没有则先手动，建好固定工作区再续开。
-明选 `--repo` 或 `--project`（后者可带 `--host`）须核项目、执行目标与多机设置，说明每次新建工作树，无法唯一解析停手动。
-bot 仅用 `--bot` 核名称与稳定 ID、新会话及聊天投递，排除全局参数。显式传本机时区，推荐备份 06:00、补采 18:00、巡检 10:00。
-第二拍卡逐单必填“实际作用对象”行，列主轮或补采、实际写根或巡检范围、主机与例外、执行身份与运行目标。
-列频率时区、摘要前缀、启用后果与停用退路。备份列首轮认领、明文实写与裁剪。逐单回复“批准第几单＋摘要前缀＋仅建禁用或验真后启用”。
-仅用 `schedule-apply` 或 `schedule` 经 `_rt06.py` 挂接，禁止手拼 automations create。
-先建禁用，再 show 逐字段验真。默认停禁用，只有预演已含且获批 `--enable-after-verify` 才启用并二次 show。
-失联或不符按同 ID 核归属，在已批退路内试停复读。仅确证禁用才报已停，否则报未决并阻断后单。
-
 ### S8 收尾与日后单点改配
 纯初始化即止。原带工作意图仅续只读 patrol、soul check、skills check 或 `backup --dry-run`，实写另批。
 入口迁移先走 S2。单改用 `--patch-stdin`，仅合原 config.json，对象递归、数组整体替换，null 是显式值且须过类型校验，无隐式删除，拒未知键。
 只读 overrides.json 不回写，列 `overrides_shadowed_keys`，实写前重核两层。边界改变走重绑，换根先执行本包停单与静止检查。
 `scope_boundary_changed == false` 仅表示本次改动本身不要求重绑。仅经 S7 list/show 核实已启、模式和完整边界才报现网正常。
 未建、禁用、漂移、未核实分别报，仅改留存等业务项不因禁用或查不到定时强迫重绑。
-<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_MD_END>>> -->
+<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_CORE_END>>> -->
 
 ## 治理分节
 仅手动，无定时。S7 跳过治理，继续已选的 backup。下列命令接 `gov.py`，自定义路径始终保留 `--config <config.json路径> --state-dir <目录>`。

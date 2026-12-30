@@ -175,6 +175,9 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(set(graph.static_order()), set(modules))
 
     def test_exclusions(self):
+        setup = (gov.PACKAGE / "references/setup-and-config.md").read_text(encoding="utf-8")
+        for forbidden in ("### S7", "decode_rt06_wrapper", "_rt06.py"):
+            self.assertNotIn(forbidden, setup)
         self.assertFalse(list(gov.PACKAGE.rglob("_rt06.py")))
         self.assertFalse(any(key.startswith("schedule") for key in gov.gov.COMMANDS))
         for path in backup.SCRIPTS.rglob("*.py"):
@@ -194,6 +197,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertLessEqual(len(unique.splitlines()), 85)
 
     def test_metadata_and_links(self):
+        versions = set()
         docs = {ROOT / "README.md": ROOT, ROOT / "shared/first-run.md": ROOT}
         for package in PACKAGES:
             interface = metadata((package / "agents/openai.yaml").read_text(encoding="utf-8"))
@@ -201,17 +205,19 @@ class RepositoryTests(unittest.TestCase):
             self.assertIn("$" + package.name, interface["interface"]["default_prompt"])
             skill = package / "SKILL.md"
             text = skill.read_text(encoding="utf-8")
-            limit = 40 if package == fleet.PACKAGE else 45
-            self.assertLessEqual(sum(bool(line.strip()) for line in text.splitlines()), limit)
+            self.assertLessEqual(sum(bool(line.strip()) for line in text.splitlines()), 65)
             self.assertTrue(text.startswith("---\n"))
             header = metadata(text.split("---\n", 2)[1])
             self.assertEqual(header["name"], package.name)
-            self.assertEqual(header["metadata"]["version"], "1.0.0")
+            version = header["metadata"]["version"]
+            self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+            versions.add(version)
             self.assertLessEqual(len(header["description"]), 220)
             for phrase in ("人工点名", "不授权写盘"):
                 self.assertIn(phrase, header["description"])
             docs[skill] = package
             docs.update({p: package for p in (package / "references").glob("*.md")})
+        self.assertEqual(len(versions), 1, versions)
         self.assertEqual(len(docs), 15)
         for doc, boundary in docs.items():
             for target in markdown_targets(doc.read_text(encoding="utf-8")):

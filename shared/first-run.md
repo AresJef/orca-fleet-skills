@@ -63,6 +63,7 @@ bot 在括号附稳定 ID、路径和摘要前缀，说明所选 Bot 的 `<bot-h
 - backup 核 `plan_sha256`，用 `--expect-plan-sha` 锁定并复核根和写者。
 首个失败即停，保留健康前包，报“已生效 / 失败或未决 / 尚未配”。续配重新探态，不重放前包。
 
+<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_SCHEDULE_START>>> -->
 ### S7 第二拍逐单核对定时
 gov 零定时，跳过该包继续 backup。首配只推进 S6 已批、读回且勾选的子集。
 预演前比对 S6 回执与磁盘生效视图，核规范路径、根、写者、分包主机 ID 与例外、模式和实写后果。
@@ -79,6 +80,7 @@ bot 仅用 `--bot` 核名称与稳定 ID、新会话及聊天投递，排除全�
 先建禁用，再 show 逐字段验真。默认停禁用，只有预演已含且获批 `--enable-after-verify` 才启用并二次 show。
 失联或不符按同 ID 核归属，在已批退路内试停复读。仅确证禁用才报已停，否则报未决并阻断后单。
 
+<!-- <<<ORCA_FLEET_MANAGED:FIRST_RUN_SCHEDULE_END>>> -->
 ### S8 收尾与日后单点改配
 纯初始化即止。原带工作意图仅续只读 patrol、soul check、skills check 或 `backup --dry-run`，实写另批。
 入口迁移先走 S2。单改用 `--patch-stdin`，仅合原 config.json，对象递归、数组整体替换，null 是显式值且须过类型校验，无隐式删除，拒未知键。
